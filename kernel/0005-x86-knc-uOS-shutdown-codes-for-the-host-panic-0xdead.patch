@@ -1,0 +1,106 @@
+From d0bcb4f7f001a4196e399fc69d6cdbaa8f2ffe10 Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Tue, 22 Dec 2026 20:31:33 +0000
+Subject: [PATCH 5/9] x86/knc: uOS shutdown codes for the host, panic -> 0xdead
+ doorbell
+
+---
+ arch/x86/platform/knc/knc.c | 43 +++++++++++++++++++++++++++++++------
+ 1 file changed, 36 insertions(+), 7 deletions(-)
+
+diff --git a/arch/x86/platform/knc/knc.c b/arch/x86/platform/knc/knc.c
+index bfde18a27..9296a13e1 100644
+--- a/arch/x86/platform/knc/knc.c
++++ b/arch/x86/platform/knc/knc.c
+@@ -23,6 +23,7 @@
+ #include <linux/irqdomain.h>
+ #include <linux/module.h>
+ #include <linux/notifier.h>
++#include <linux/panic_notifier.h>
+ #include <linux/io.h>
+ #include <linux/kernel.h>
+ #include <linux/pm.h>
+@@ -339,6 +340,15 @@ static void __init knc_early_parse_smp_cfg(void)
+ /* Shutdown: tell the host through the SBOX doorbell                  */
+ /* ------------------------------------------------------------------ */
+ 
++/*
++ * The host (mpss micscif_nm) decodes SDBIC1 with the uOS's Linux 2.6.38
++ * system_state numbers, not ours; 0xdead = card crashed.
++ */
++#define KNC_UOS_HALT		2
++#define KNC_UOS_POWER_OFF	3
++#define KNC_UOS_RESTART		4
++#define KNC_UOS_CRASH		0xdead
++
+ static void knc_notify_host(u16 state)
+ {
+ 	if (!knc_sbox)
+@@ -347,7 +357,7 @@ static void knc_notify_host(u16 state)
+ 	pr_alert("told host: system state %u\n", state);
+ }
+ 
+-static void knc_halt(void)
++static void knc_halt_loop(void)
+ {
+ 	for (;;)
+ 		native_halt();
+@@ -356,23 +366,41 @@ static void knc_halt(void)
+ static void knc_power_off(void)
+ {
+ 	native_machine_shutdown();
+-	knc_notify_host(SYSTEM_POWER_OFF);
+-	knc_halt();
++	knc_notify_host(KNC_UOS_POWER_OFF);
++	knc_halt_loop();
+ }
+ 
+ static void knc_restart(char *cmd)
+ {
+ 	native_machine_shutdown();
+-	knc_notify_host(SYSTEM_RESTART);
+-	knc_halt();
++	knc_notify_host(KNC_UOS_RESTART);
++	knc_halt_loop();
+ }
+ 
+ static void knc_emergency_restart(void)
+ {
+-	knc_notify_host(SYSTEM_RESTART);
+-	knc_halt();
++	knc_notify_host(KNC_UOS_RESTART);
++	knc_halt_loop();
++}
++
++static void knc_halt(void)
++{
++	native_machine_shutdown();
++	knc_notify_host(KNC_UOS_HALT);
++	knc_halt_loop();
+ }
+ 
++static int knc_panic_notify(struct notifier_block *nb, unsigned long ev, void *p)
++{
++	knc_notify_host(KNC_UOS_CRASH);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block knc_panic_nb = {
++	.notifier_call	= knc_panic_notify,
++	.priority	= INT_MIN,	/* after the messages are out */
++};
++
+ static unsigned char knc_get_nmi_reason(void)
+ {
+ 	return 0;	/* no port 0x61 */
+@@ -631,6 +659,7 @@ static void knc_hb(struct timer_list *t)
+ static int __init knc_report_post(void)
+ {
+ 	knc_post(0x100);
++	atomic_notifier_chain_register(&panic_notifier_list, &knc_panic_nb);
+ 	timer_setup(&knc_hb_timer, knc_hb, 0);
+ 	mod_timer(&knc_hb_timer, jiffies + HZ);
+ 	return 0;
+-- 
+2.43.0
+

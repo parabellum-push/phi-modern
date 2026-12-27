@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+[ "$1" != purge ] || rm -rf /var/lib/phi-card
+systemctl daemon-reload 2>/dev/null || true

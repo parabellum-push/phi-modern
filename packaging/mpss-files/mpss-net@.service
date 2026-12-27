@@ -1,0 +1,9 @@
+[Unit]
+Description=Host-side address for Xeon Phi virtual NIC %i
+BindsTo=sys-subsystem-net-devices-%i.device
+After=sys-subsystem-net-devices-%i.device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/mpss/mpss-hostnet %i

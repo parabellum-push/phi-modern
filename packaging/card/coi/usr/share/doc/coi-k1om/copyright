@@ -1,0 +1,7 @@
+These files are unmodified binaries from Intel MPSS 3.8.6 (mpss-sdk-k1om, card sysroot):
+  coi_daemon, libcoi_device     mpss-coi-3.8.6           LGPL-2.1 (parts BSD)
+  libscif                       libscif-3.8.6            LGPL-2.1
+  ld-linux-k1om, libc, libm, libdl, libpthread, librt, libnss_files   glibc (k1om)   LGPL-2.1
+  libgcc_s, libstdc++           gcc 5.1.1 (k1om)         GPL-3 with the GCC Runtime Library Exception
+The init script /etc/init.d/coi is new (GPL-2).
+Source: the matching phi-opencl source archive, directory mpss-3.8.6/.

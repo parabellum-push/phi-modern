@@ -1,0 +1,2051 @@
+diff --git a/sysdeps/unix/sysv/linux/x86_64/64/knc/configure b/sysdeps/unix/sysv/linux/x86_64/64/knc/configure
+new file mode 100644
+index 00000000..646b2976
+--- /dev/null
++++ b/sysdeps/unix/sysv/linux/x86_64/64/knc/configure
+@@ -0,0 +1,11 @@
++# This file is generated from configure.ac by Autoconf.  DO NOT EDIT!
++ # Local configure fragment for sysdeps/unix/sysv/linux/x86_64/64/knc.
++
++test -n "$libc_cv_slibdir" ||
++case "$prefix" in
++/usr | /usr/)
++  libc_cv_slibdir='/lib'
++  libc_cv_rtlddir='/lib'
++  ;;
++esac
++
+diff --git a/sysdeps/unix/sysv/linux/x86_64/64/knc/configure.ac b/sysdeps/unix/sysv/linux/x86_64/64/knc/configure.ac
+new file mode 100644
+index 00000000..e17dc413
+--- /dev/null
++++ b/sysdeps/unix/sysv/linux/x86_64/64/knc/configure.ac
+@@ -0,0 +1,4 @@
++GLIBC_PROVIDES dnl See aclocal.m4 in the top level source directory.
++# Local configure fragment for sysdeps/unix/sysv/linux/x86_64/64/knc.
++
++LIBC_SLIBDIR_RTLDDIR([lib], [lib])
+diff --git a/sysdeps/unix/sysv/linux/x86_64/64/knc/getcontext.S b/sysdeps/unix/sysv/linux/x86_64/64/knc/getcontext.S
+new file mode 100644
+index 00000000..398081d1
+--- /dev/null
++++ b/sysdeps/unix/sysv/linux/x86_64/64/knc/getcontext.S
+@@ -0,0 +1,118 @@
++/* Knights Corner: generated from ../../getcontext.S with the MXCSR (SSE) accesses
++   removed; the CPU has no SSE.  The saved MXCSR is its reset value.  */
++/* Save current context.
++   Copyright (C) 2002-2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <sysdep.h>
++#include <asm/prctl.h>
++
++#include "ucontext_i.h"
++
++/*  int __getcontext (ucontext_t *ucp)
++
++  Saves the machine context in UCP such that when it is activated,
++  it appears as if __getcontext() returned again.
++
++  This implementation is intended to be used for *synchronous* context
++  switches only.  Therefore, it does not have to save anything
++  other than the PRESERVED state.  */
++
++
++ENTRY(__getcontext)
++	/* Save the preserved registers, the registers used for passing
++	   args, and the return address.  */
++	movq	%rbx, oRBX(%rdi)
++	movq	%rbp, oRBP(%rdi)
++	movq	%r12, oR12(%rdi)
++	movq	%r13, oR13(%rdi)
++	movq	%r14, oR14(%rdi)
++	movq	%r15, oR15(%rdi)
++
++	movq	%rdi, oRDI(%rdi)
++	movq	%rsi, oRSI(%rdi)
++	movq	%rdx, oRDX(%rdi)
++	movq	%rcx, oRCX(%rdi)
++	movq	%r8, oR8(%rdi)
++	movq	%r9, oR9(%rdi)
++
++	movq	(%rsp), %rcx
++	movq	%rcx, oRIP(%rdi)
++	leaq	8(%rsp), %rcx		/* Exclude the return address.  */
++	movq	%rcx, oRSP(%rdi)
++
++#if SHSTK_ENABLED
++	/* Check if shadow stack is enabled.  */
++	testl	$X86_FEATURE_1_SHSTK, %fs:FEATURE_1_OFFSET
++	jz	L(no_shstk)
++
++	xorl	%eax, %eax
++	cmpq	%fs:SSP_BASE_OFFSET, %rax
++	jnz	L(shadow_stack_bound_recorded)
++
++	/* When the shadow stack base is unset, the default shadow
++	   stack is in use.  Use the current shadow stack pointer
++	   as the marker for the default shadow stack.  */
++	rdsspq	%rax
++	movq	%rax, %fs:SSP_BASE_OFFSET
++
++L(shadow_stack_bound_recorded):
++	/* Get the current shadow stack pointer.  */
++	rdsspq	%rax
++	/* NB: Save the caller's shadow stack so that we can jump back
++	   to the caller directly.  */
++	addq	$8, %rax
++	movq	%rax, oSSP(%rdi)
++
++	/* Save the current shadow stack base in ucontext.  */
++	movq	%fs:SSP_BASE_OFFSET, %rax
++	movq	%rax, (oSSP + 8)(%rdi)
++
++L(no_shstk):
++#endif
++	/* We have separate floating-point register content memory on the
++	   stack.  We use the __fpregs_mem block in the context.  Set the
++	   links up correctly.  */
++
++	leaq	oFPREGSMEM(%rdi), %rcx
++	movq	%rcx, oFPREGS(%rdi)
++	/* Save the floating-point environment.  */
++	fnstenv	(%rcx)
++	fldenv	(%rcx)
++	movl	$0x1f80, oMXCSR(%rdi)
++
++	/* Save the current signal mask with
++	   rt_sigprocmask (SIG_BLOCK, NULL, set,_NSIG/8).  */
++	leaq	oSIGMASK(%rdi), %rdx
++	xorl	%esi,%esi
++#if SIG_BLOCK == 0
++	xorl	%edi, %edi
++#else
++	movl	$SIG_BLOCK, %edi
++#endif
++	movl	$_NSIG8,%r10d
++	movl	$__NR_rt_sigprocmask, %eax
++	syscall
++	cmpq	$-4095, %rax		/* Check %rax for error.  */
++	jae	SYSCALL_ERROR_LABEL	/* Jump to error handler if error.  */
++
++	/* All done, return 0 for success.  */
++	xorl	%eax, %eax
++	ret
++PSEUDO_END(__getcontext)
++
++weak_alias (__getcontext, getcontext)
+diff --git a/sysdeps/unix/sysv/linux/x86_64/64/knc/setcontext.S b/sysdeps/unix/sysv/linux/x86_64/64/knc/setcontext.S
+new file mode 100644
+index 00000000..9dd60a21
+--- /dev/null
++++ b/sysdeps/unix/sysv/linux/x86_64/64/knc/setcontext.S
+@@ -0,0 +1,198 @@
++/* Knights Corner: generated from ../../setcontext.S with the MXCSR (SSE) accesses
++   removed; the CPU has no SSE.  The saved MXCSR is its reset value.  */
++/* Install given context.
++   Copyright (C) 2002-2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <sysdep.h>
++#include <asm/prctl.h>
++
++#include "ucontext_i.h"
++
++
++/*  int __setcontext (const ucontext_t *ucp)
++
++  Restores the machine context in UCP and thereby resumes execution
++  in that context.
++
++  This implementation is intended to be used for *synchronous* context
++  switches only.  Therefore, it does not have to restore anything
++  other than the PRESERVED state.  */
++
++ENTRY(__setcontext)
++	/* Save argument since syscall will destroy it.  */
++	pushq	%rdi
++	cfi_adjust_cfa_offset(8)
++
++	/* Set the signal mask with
++	   rt_sigprocmask (SIG_SETMASK, mask, NULL, _NSIG/8).  */
++	leaq	oSIGMASK(%rdi), %rsi
++	xorl	%edx, %edx
++	movl	$SIG_SETMASK, %edi
++	movl	$_NSIG8,%r10d
++	movl	$__NR_rt_sigprocmask, %eax
++	syscall
++	/* Pop the pointer into RDX. The choice is arbitrary, but
++	   leaving RDI and RSI available for use later can avoid
++	   shuffling values.  */
++	popq	%rdx
++	cfi_adjust_cfa_offset(-8)
++	cmpq	$-4095, %rax		/* Check %rax for error.  */
++	jae	SYSCALL_ERROR_LABEL	/* Jump to error handler if error.  */
++
++	/* Restore the floating-point context.  Not the registers, only the
++	   rest.  */
++	movq	oFPREGS(%rdx), %rcx
++	fldenv	(%rcx)
++	/* ldmxcsr removed (no SSE) */
++
++
++	/* Load the new stack pointer, the preserved registers and
++	   registers used for passing args.  */
++	cfi_def_cfa(%rdx, 0)
++	cfi_offset(%rbx,oRBX)
++	cfi_offset(%rbp,oRBP)
++	cfi_offset(%r12,oR12)
++	cfi_offset(%r13,oR13)
++	cfi_offset(%r14,oR14)
++	cfi_offset(%r15,oR15)
++	cfi_offset(%rsp,oRSP)
++	cfi_offset(%rip,oRIP)
++
++	movq	oRSP(%rdx), %rsp
++	movq	oRBX(%rdx), %rbx
++	movq	oRBP(%rdx), %rbp
++	movq	oR12(%rdx), %r12
++	movq	oR13(%rdx), %r13
++	movq	oR14(%rdx), %r14
++	movq	oR15(%rdx), %r15
++
++#if SHSTK_ENABLED
++	/* Check if shadow stack is enabled.  */
++	testl	$X86_FEATURE_1_SHSTK, %fs:FEATURE_1_OFFSET
++	jz	L(no_shstk)
++
++	/* If the base of the target shadow stack is the same as the
++	   base of the current shadow stack, we unwind the shadow
++	   stack.  Otherwise it is a stack switch and we look for a
++	   restore token.  */
++	movq	oSSP(%rdx), %rsi
++	movq	%rsi, %rdi
++
++	/* Get the base of the target shadow stack.  */
++	movq	(oSSP + 8)(%rdx), %rcx
++	cmpq	%fs:SSP_BASE_OFFSET, %rcx
++	je	L(unwind_shadow_stack)
++
++L(find_restore_token_loop):
++	/* Look for a restore token.  */
++	movq	-8(%rsi), %rax
++	andq	$-8, %rax
++	cmpq	%rsi, %rax
++	je	L(restore_shadow_stack)
++
++	/* Try the next slot.  */
++	subq	$8, %rsi
++	jmp	L(find_restore_token_loop)
++
++L(restore_shadow_stack):
++	/* Pop return address from the shadow stack since setcontext
++	   will not return.  */
++	movq	$1, %rax
++	incsspq	%rax
++
++	/* Use the restore stoken to restore the target shadow stack.  */
++	rstorssp -8(%rsi)
++
++	/* Save the restore token on the old shadow stack.  NB: This
++	   restore token may be checked by setcontext or swapcontext
++	   later.  */
++	saveprevssp
++
++	/* Record the new shadow stack base that was switched to.  */
++	movq	(oSSP + 8)(%rdx), %rax
++	movq	%rax, %fs:SSP_BASE_OFFSET
++
++L(unwind_shadow_stack):
++	rdsspq	%rcx
++	subq	%rdi, %rcx
++	je	L(skip_unwind_shadow_stack)
++	negq	%rcx
++	shrq	$3, %rcx
++	movl	$255, %esi
++L(loop):
++	cmpq	%rsi, %rcx
++	cmovb	%rcx, %rsi
++	incsspq	%rsi
++	subq	%rsi, %rcx
++	ja	L(loop)
++
++L(skip_unwind_shadow_stack):
++	movq	oRSI(%rdx), %rsi
++	movq	oRDI(%rdx), %rdi
++	movq	oRCX(%rdx), %rcx
++	movq	oR8(%rdx), %r8
++	movq	oR9(%rdx), %r9
++
++	/* Get the return address set with getcontext.  */
++	movq	oRIP(%rdx), %r10
++
++	/* Setup finally %rdx.  */
++	movq	oRDX(%rdx), %rdx
++
++	/* Check if return address is valid for the case when setcontext
++	   is invoked from __start_context with linked context.  */
++	rdsspq	%rax
++	cmpq	(%rax), %r10
++	/* Clear RAX to indicate success.  NB: Don't use xorl to keep
++	   EFLAGS for jne.  */
++	movl	$0, %eax
++	jne	L(jmp)
++	/* Return to the new context if return address valid.  */
++	pushq	%r10
++	ret
++
++L(jmp):
++	/* Jump to the new context directly.  */
++	jmp	*%r10
++
++L(no_shstk):
++#endif
++	/* The following ret should return to the address set with
++	getcontext.  Therefore push the address on the stack.  */
++	movq	oRIP(%rdx), %rcx
++	pushq	%rcx
++
++	movq	oRSI(%rdx), %rsi
++	movq	oRDI(%rdx), %rdi
++	movq	oRCX(%rdx), %rcx
++	movq	oR8(%rdx), %r8
++	movq	oR9(%rdx), %r9
++
++	/* Setup finally %rdx.  */
++	movq	oRDX(%rdx), %rdx
++
++	/* End FDE here, we fall into another context.  */
++	cfi_endproc
++	cfi_startproc
++
++	/* Clear rax to indicate success.  */
++	xorl	%eax, %eax
++	ret
++PSEUDO_END(__setcontext)
++
++weak_alias (__setcontext, setcontext)
+diff --git a/sysdeps/unix/sysv/linux/x86_64/64/knc/shlib-versions b/sysdeps/unix/sysv/linux/x86_64/64/knc/shlib-versions
+new file mode 100644
+index 00000000..f1094f5c
+--- /dev/null
++++ b/sysdeps/unix/sysv/linux/x86_64/64/knc/shlib-versions
+@@ -0,0 +1,4 @@
++# Knights Corner (x86_64-linux-gnuknc): own dynamic linker name, so it can
++# never be confused with the amd64 one.
++DEFAULT			GLIBC_2.2.5
++ld=ld-linux-knc.so.2
+diff --git a/sysdeps/unix/sysv/linux/x86_64/64/knc/swapcontext.S b/sysdeps/unix/sysv/linux/x86_64/64/knc/swapcontext.S
+new file mode 100644
+index 00000000..583f5b67
+--- /dev/null
++++ b/sysdeps/unix/sysv/linux/x86_64/64/knc/swapcontext.S
+@@ -0,0 +1,238 @@
++/* Knights Corner: generated from ../../swapcontext.S with the MXCSR (SSE) accesses
++   removed; the CPU has no SSE.  The saved MXCSR is its reset value.  */
++/* Save current context and install the given one.
++   Copyright (C) 2002-2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <sysdep.h>
++#include <asm/prctl.h>
++
++#include "ucontext_i.h"
++
++
++/* int __swapcontext (ucontext_t *oucp, const ucontext_t *ucp);
++
++  Saves the machine context in oucp such that when it is activated,
++  it appears as if __swapcontextt() returned again, restores the
++  machine context in ucp and thereby resumes execution in that
++  context.
++
++  This implementation is intended to be used for *synchronous* context
++  switches only.  Therefore, it does not have to save anything
++  other than the PRESERVED state.  */
++
++ENTRY(__swapcontext)
++	/* Save the preserved registers, the registers used for passing args,
++	   and the return address.  */
++	movq	%rbx, oRBX(%rdi)
++	movq	%rbp, oRBP(%rdi)
++	movq	%r12, oR12(%rdi)
++	movq	%r13, oR13(%rdi)
++	movq	%r14, oR14(%rdi)
++	movq	%r15, oR15(%rdi)
++
++	movq	%rdi, oRDI(%rdi)
++	movq	%rsi, oRSI(%rdi)
++	movq	%rdx, oRDX(%rdi)
++	movq	%rcx, oRCX(%rdi)
++	movq	%r8, oR8(%rdi)
++	movq	%r9, oR9(%rdi)
++
++	movq	(%rsp), %rcx
++	movq	%rcx, oRIP(%rdi)
++	leaq	8(%rsp), %rcx		/* Exclude the return address.  */
++	movq	%rcx, oRSP(%rdi)
++
++	/* We have separate floating-point register content memory on the
++	   stack.  We use the __fpregs_mem block in the context.  Set the
++	   links up correctly.  */
++	leaq	oFPREGSMEM(%rdi), %rcx
++	movq	%rcx, oFPREGS(%rdi)
++	/* Save the floating-point environment.  */
++	fnstenv	(%rcx)
++	movl	$0x1f80, oMXCSR(%rdi)
++
++
++	/* The syscall destroys some registers, save them.  */
++	movq	%rsi, %r12
++	movq	%rdi, %r9
++
++	/* Save the current signal mask and install the new one with
++	   rt_sigprocmask (SIG_BLOCK, newset, oldset,_NSIG/8).  */
++	leaq	oSIGMASK(%rdi), %rdx
++	leaq	oSIGMASK(%rsi), %rsi
++	movl	$SIG_SETMASK, %edi
++	movl	$_NSIG8,%r10d
++	movl	$__NR_rt_sigprocmask, %eax
++	syscall
++	cmpq	$-4095, %rax		/* Check %rax for error.  */
++	jae	SYSCALL_ERROR_LABEL	/* Jump to error handler if error.  */
++
++	/* Restore destroyed register into RDX. The choice is arbitrary,
++	   but leaving RDI and RSI available for use later can avoid
++	   shuffling values.  */
++	movq	%r12, %rdx
++
++	/* Restore the floating-point context.  Not the registers, only the
++	   rest.  */
++	movq	oFPREGS(%rdx), %rcx
++	fldenv	(%rcx)
++	/* ldmxcsr removed (no SSE) */
++
++	/* Load the new stack pointer and the preserved registers.  */
++	movq	oRSP(%rdx), %rsp
++	movq	oRBX(%rdx), %rbx
++	movq	oRBP(%rdx), %rbp
++	movq	oR12(%rdx), %r12
++	movq	oR13(%rdx), %r13
++	movq	oR14(%rdx), %r14
++	movq	oR15(%rdx), %r15
++
++#if SHSTK_ENABLED
++	/* Check if shadow stack is enabled.  */
++	testl	$X86_FEATURE_1_SHSTK, %fs:FEATURE_1_OFFSET
++	jz	L(no_shstk)
++
++	xorl	%eax, %eax
++	cmpq	%fs:SSP_BASE_OFFSET, %rax
++	jnz	L(shadow_stack_bound_recorded)
++
++	/* When the shadow stack base is unset, the default shadow
++	   stack is in use.  Use the current shadow stack pointer
++	   as the marker for the default shadow stack.  */
++	rdsspq	%rax
++	movq	%rax, %fs:SSP_BASE_OFFSET
++
++L(shadow_stack_bound_recorded):
++        /* If we unwind the stack, we can't undo stack unwinding.  Just
++	   save the target shadow stack pointer as the current shadow
++	   stack pointer.   */
++	movq	oSSP(%rdx), %rcx
++	movq	%rcx, oSSP(%r9)
++
++	/* Save the base of the current shadow stack.  */
++	movq	%fs:SSP_BASE_OFFSET, %rax
++	movq	%rax, (oSSP + 8)(%r9)
++
++	/* If the base of the target shadow stack is the same as the
++	   base of the current shadow stack, we unwind the shadow
++	   stack.  Otherwise it is a stack switch and we look for a
++	   restore token.  */
++	movq	oSSP(%rdx), %rsi
++	movq	%rsi, %rdi
++
++	/* Get the base of the target shadow stack.  */
++	movq	(oSSP + 8)(%rdx), %rcx
++	cmpq	%fs:SSP_BASE_OFFSET, %rcx
++	je	L(unwind_shadow_stack)
++
++L(find_restore_token_loop):
++	/* Look for a restore token.  */
++	movq	-8(%rsi), %rax
++	andq	$-8, %rax
++	cmpq	%rsi, %rax
++	je	L(restore_shadow_stack)
++
++	/* Try the next slot.  */
++	subq	$8, %rsi
++	jmp	L(find_restore_token_loop)
++
++L(restore_shadow_stack):
++        /* The target shadow stack will be restored.  Save the current
++	   shadow stack pointer.  */
++	rdsspq	%rcx
++	movq	%rcx, oSSP(%r9)
++
++	/* Restore the target shadow stack.  */
++	rstorssp -8(%rsi)
++
++	/* Save the restore token on the old shadow stack.  NB: This
++	   restore token may be checked by setcontext or swapcontext
++	   later.  */
++	saveprevssp
++
++	/* Record the new shadow stack base that was switched to.   */
++	movq	(oSSP + 8)(%rdx), %rax
++	movq	%rax, %fs:SSP_BASE_OFFSET
++
++L(unwind_shadow_stack):
++	rdsspq	%rcx
++	subq	%rdi, %rcx
++	je	L(skip_unwind_shadow_stack)
++	negq	%rcx
++	shrq	$3, %rcx
++	movl	$255, %esi
++L(loop):
++	cmpq	%rsi, %rcx
++	cmovb	%rcx, %rsi
++	incsspq	%rsi
++	subq	%rsi, %rcx
++	ja	L(loop)
++
++L(skip_unwind_shadow_stack):
++	/* Setup registers used for passing args.  */
++	movq	oRDI(%rdx), %rdi
++	movq	oRSI(%rdx), %rsi
++	movq	oRCX(%rdx), %rcx
++	movq	oR8(%rdx), %r8
++	movq	oR9(%rdx), %r9
++
++	/* Get the return address set with getcontext.  */
++	movq	oRIP(%rdx), %r10
++
++	/* Setup finally %rdx.  */
++	movq	oRDX(%rdx), %rdx
++
++	/* Check if return address is valid for the case when setcontext
++	   is invoked from __start_context with linked context.  */
++	rdsspq	%rax
++	cmpq	(%rax), %r10
++	/* Clear rax to indicate success.  NB: Don't use xorl to keep
++	   EFLAGS for jne.  */
++	movl	$0, %eax
++	jne	L(jmp)
++	/* Return to the new context if return address valid.  */
++	pushq	%r10
++	ret
++
++L(jmp):
++	/* Jump to the new context directly.  */
++	jmp	*%r10
++
++L(no_shstk):
++#endif
++	/* The following ret should return to the address set with
++	getcontext.  Therefore push the address on the stack.  */
++	movq	oRIP(%rdx), %rcx
++	pushq	%rcx
++
++	/* Setup registers used for passing args.  */
++	movq	oRDI(%rdx), %rdi
++	movq	oRSI(%rdx), %rsi
++	movq	oRCX(%rdx), %rcx
++	movq	oR8(%rdx), %r8
++	movq	oR9(%rdx), %r9
++
++	/* Setup finally %rdx.  */
++	movq	oRDX(%rdx), %rdx
++
++	/* Clear rax to indicate success.  */
++	xorl	%eax, %eax
++	ret
++PSEUDO_END(__swapcontext)
++
++weak_alias (__swapcontext, swapcontext)
+diff --git a/sysdeps/x86/configure b/sysdeps/x86/configure
+index 0798f194..90ae1b11 100644
+--- a/sysdeps/x86/configure
++++ b/sysdeps/x86/configure
+@@ -142,7 +142,7 @@ libc_cv_have_x86_isa_level=4
+ libc_cv_have_x86_isa_level=3
+ #elif MINIMUM_X86_ISA_LEVEL == 2
+ libc_cv_have_x86_isa_level=2
+-#elif defined __x86_64__
++#elif defined __x86_64__ && !defined __KNC_ABI__
+ libc_cv_have_x86_isa_level=baseline
+ #elif MINIMUM_X86_ISA_LEVEL == 1
+ libc_cv_have_x86_isa_level=1
+diff --git a/sysdeps/x86/configure.ac b/sysdeps/x86/configure.ac
+index 1e9c4d86..5140455b 100644
+--- a/sysdeps/x86/configure.ac
++++ b/sysdeps/x86/configure.ac
+@@ -96,7 +96,7 @@ libc_cv_have_x86_isa_level=4
+ libc_cv_have_x86_isa_level=3
+ #elif MINIMUM_X86_ISA_LEVEL == 2
+ libc_cv_have_x86_isa_level=2
+-#elif defined __x86_64__
++#elif defined __x86_64__ && !defined __KNC_ABI__
+ libc_cv_have_x86_isa_level=baseline
+ #elif MINIMUM_X86_ISA_LEVEL == 1
+ libc_cv_have_x86_isa_level=1
+diff --git a/sysdeps/x86_64/64/knc/fpu/e_powl.S b/sysdeps/x86_64/64/knc/fpu/e_powl.S
+new file mode 100644
+index 00000000..c7e6f69c
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/e_powl.S
+@@ -0,0 +1,448 @@
++/* Generated for Knights Corner from sysdeps/x86_64/fpu/e_powl.S: the CPU
++   (P54C-based) has no fcomi/fucomi, so each is replaced by fcom/fucom,
++   fnstsw %ax and sahf, which set ZF/PF/CF the same way.  %rax is saved
++   below the red zone.  */
++	.macro KNC_FCOMI insn, reg
++	leaq	-136(%rsp), %rsp
++	movq	%rax, (%rsp)
++	\insn	\reg
++	fnstsw	%ax
++	sahf
++	movq	(%rsp), %rax
++	leaq	136(%rsp), %rsp
++	.endm
++/* ix87 specific implementation of pow function.
++   Copyright (C) 1996-2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <machine/asm.h>
++#include <x86_64-math-asm.h>
++#include <libm-alias-finite.h>
++
++	.section .rodata.cst8,"aM",@progbits,8
++
++	.p2align 3
++	.type one,@object
++one:	.double 1.0
++	ASM_SIZE_DIRECTIVE(one)
++	.type p2,@object
++p2:	.byte 0, 0, 0, 0, 0, 0, 0x10, 0x40
++	ASM_SIZE_DIRECTIVE(p2)
++	.type p63,@object
++p63:	.byte 0, 0, 0, 0, 0, 0, 0xe0, 0x43
++	ASM_SIZE_DIRECTIVE(p63)
++	.type p64,@object
++p64:	.byte 0, 0, 0, 0, 0, 0, 0xf0, 0x43
++	ASM_SIZE_DIRECTIVE(p64)
++	.type p78,@object
++p78:	.byte 0, 0, 0, 0, 0, 0, 0xd0, 0x44
++	ASM_SIZE_DIRECTIVE(p78)
++	.type pm79,@object
++pm79:	.byte 0, 0, 0, 0, 0, 0, 0, 0x3b
++	ASM_SIZE_DIRECTIVE(pm79)
++
++	.section .rodata.cst16,"aM",@progbits,16
++
++	.p2align 3
++	.type infinity,@object
++inf_zero:
++infinity:
++	.byte 0, 0, 0, 0, 0, 0, 0xf0, 0x7f
++	ASM_SIZE_DIRECTIVE(infinity)
++	.type zero,@object
++zero:	.double 0.0
++	ASM_SIZE_DIRECTIVE(zero)
++	.type minf_mzero,@object
++minf_mzero:
++minfinity:
++	.byte 0, 0, 0, 0, 0, 0, 0xf0, 0xff
++mzero:
++	.byte 0, 0, 0, 0, 0, 0, 0, 0x80
++	ASM_SIZE_DIRECTIVE(minf_mzero)
++DEFINE_LDBL_MIN
++
++#ifdef PIC
++# define MO(op) op##(%rip)
++#else
++# define MO(op) op
++#endif
++
++	.text
++ENTRY(__ieee754_powl)
++	fldt	24(%rsp)	// y
++	fxam
++
++
++	fnstsw
++	movb	%ah, %dl
++	andb	$0x45, %ah
++	cmpb	$0x40, %ah	// is y == 0 ?
++	je	11f
++
++	cmpb	$0x05, %ah	// is y == ±inf ?
++	je	12f
++
++	cmpb	$0x01, %ah	// is y == NaN ?
++	je	30f
++
++	fldt	8(%rsp)		// x : y
++
++	fxam
++	fnstsw
++	movb	%ah, %dh
++	andb	$0x45, %ah
++	cmpb	$0x40, %ah
++	je	20f		// x is ±0
++
++	cmpb	$0x05, %ah
++	je	15f		// x is ±inf
++
++	cmpb	$0x01, %ah
++	je	31f		// x is NaN
++
++	fxch			// y : x
++
++	/* fistpll raises invalid exception for |y| >= 1L<<63.  */
++	fldl	MO(p63)		// 1L<<63 : y : x
++	fld	%st(1)		// y : 1L<<63 : y : x
++	fabs			// |y| : 1L<<63 : y : x
++	KNC_FCOMI fcomp, %st(1)	// 1L<<63 : y : x
++	fstp	%st(0)		// y : x
++	jnc	2f
++
++	/* First see whether `y' is a natural number.  In this case we
++	   can use a more precise algorithm.  */
++	fld	%st		// y : y : x
++	fistpll	-8(%rsp)	// y : x
++	fildll	-8(%rsp)	// int(y) : y : x
++	KNC_FCOMI fucomp, %st(1)	// y : x
++	je	9f
++
++	// If y has absolute value at most 0x1p-79, then any finite
++	// nonzero x will result in 1.  Saturate y to those bounds to
++	// avoid underflow in the calculation of y*log2(x).
++	fldl	MO(pm79)	// 0x1p-79 : y : x
++	fld	%st(1)		// y : 0x1p-79 : y : x
++	fabs			// |y| : 0x1p-79 : y : x
++	KNC_FCOMI fcomp, %st(1)	// 0x1p-79 : y : x
++	fstp	%st(0)		// y : x
++	jnc	3f
++	fstp	%st(0)		// pop y
++	fldl	MO(pm79)	// 0x1p-79 : x
++	testb	$2, %dl
++	jnz	3f		// y > 0
++	fchs			// -0x1p-79 : x
++	jmp	3f
++
++9:	/* OK, we have an integer value for y.  Unless very small
++	   (we use < 4), use the algorithm for real exponent to avoid
++	   accumulation of errors.  */
++	fldl	MO(p2)		// 4 : y : x
++	fld	%st(1)		// y : 4 : y : x
++	fabs			// |y| : 4 : y : x
++	KNC_FCOMI fcomp, %st(1)	// 4 : y : x
++	fstp	%st(0)		// y : x
++	jnc	3f
++
++	/* Here onwards, it's just integral y in range [-3, 3].  */
++	movq	-8(%rsp),%rax
++	orq	$0, %rax
++	fstp	%st(0)		// x
++	jns	4f		// y >= 0, jump
++	fdivrl	MO(one)		// 1/x		(now referred to as x)
++	negq	%rax
++4:	fldl	MO(one)		// 1 : x
++
++	/* y range is further reduced to [0, 3].  Simply walk through the
++	   options.  First up, 0 and 1.  */
++	test	%eax, %eax
++	jz	6f
++	fxch			// x : 1
++	subl	$1, %eax
++	jz	6f
++
++	/* Finally, y == 2 and 3.  For y == 3 we do |x| * x * |x| because x * x
++	   and |x| * |x| decay faster towards infinity compared to x * |x|.  */
++	fld	%st		// x : x : 1
++	fabs			// |x| : x : 1
++	fxch			// x : |x| : 1
++	fld	%st(1)		// |x| : x : |x| : 1
++	testb	$1, %al
++	jz	7f
++	fmulp	%st(2)		// x : |x| * |x| : 1
++	fstp	%st(0)		// |x| * |x| : 1
++	jmp	6f
++7:	fmulp			// |x| * x : |x| : 1
++	fmulp			// |x| * x * |x| : 1
++
++	/* We come here with the stack as RES : <something>, so pop off
++	   <something>.  */
++6:	fstp	%st(1)
++	LDBL_CHECK_FORCE_UFLOW_NONNAN
++	ret
++
++	/* y is ±NAN */
++30:	fldt	8(%rsp)		// x : y
++	fldl	MO(one)		// 1.0 : x : y
++	KNC_FCOMI fucomp, %st(1)	// x : y
++	je	32f
++31:	/* At least one argument NaN, and result should be NaN.  */
++	faddp
++	ret
++32:	jc	31b
++	/* pow (1, NaN); check if the NaN signaling.  */
++	testb	$0x40, 31(%rsp)
++	jz	31b
++	fstp	%st(1)
++	ret
++
++	.align ALIGNARG(4)
++2:	// y is a large integer (absolute value at least 1L<<63).
++	// If y has absolute value at least 1L<<78, then any finite
++	// nonzero x will result in 0 (underflow), 1 or infinity (overflow).
++	// Saturate y to those bounds to avoid overflow in the calculation
++	// of y*log2(x).
++	fldl	MO(p78)		// 1L<<78 : y : x
++	fld	%st(1)		// y : 1L<<78 : y : x
++	fabs			// |y| : 1L<<78 : y : x
++	KNC_FCOMI fcomp, %st(1)	// 1L<<78 : y : x
++	fstp	%st(0)		// y : x
++	jc	3f
++	fstp	%st(0)		// pop y
++	fldl	MO(p78)		// 1L<<78 : x
++	testb	$2, %dl
++	jz	3f		// y > 0
++	fchs			// -(1L<<78) : x
++	.align ALIGNARG(4)
++3:	/* y is a real number.  */
++	subq	$40, %rsp
++	cfi_adjust_cfa_offset (40)
++	fstpt	16(%rsp)	// x
++	fstpt	(%rsp)		// <empty>
++	call	HIDDEN_JUMPTARGET (__powl_helper)	// <result>
++	addq	$40, %rsp
++	cfi_adjust_cfa_offset (-40)
++	ret
++
++	// pow(x,±0) = 1, unless x is sNaN
++	.align ALIGNARG(4)
++11:	fstp	%st(0)		// pop y
++	fldt	8(%rsp)		// x
++	fxam
++	fnstsw
++	andb	$0x45, %ah
++	cmpb	$0x01, %ah
++	je	112f		// x is NaN
++111:	fstp	%st(0)
++	fldl	MO(one)
++	ret
++
++112:	testb	$0x40, 15(%rsp)
++	jnz	111b
++	fadd	%st(0)
++	ret
++
++	// y == ±inf
++	.align ALIGNARG(4)
++12:	fstp	%st(0)		// pop y
++	fldl	MO(one)		// 1
++	fldt	8(%rsp)		// x : 1
++	fabs			// abs(x) : 1
++	fucompp			// < 1, == 1, or > 1
++	fnstsw
++	andb	$0x45, %ah
++	cmpb	$0x45, %ah
++	je	13f		// jump if x is NaN
++
++	cmpb	$0x40, %ah
++	je	14f		// jump if |x| == 1
++
++	shlb	$1, %ah
++	xorb	%ah, %dl
++	andl	$2, %edx
++#ifdef PIC
++	lea	inf_zero(%rip),%rcx
++	fldl	(%rcx, %rdx, 4)
++#else
++	fldl	inf_zero(,%rdx, 4)
++#endif
++	ret
++
++	.align ALIGNARG(4)
++14:	fldl	MO(one)
++	ret
++
++	.align ALIGNARG(4)
++13:	fldt	8(%rsp)		// load x == NaN
++	fadd	%st(0)
++	ret
++
++	.align ALIGNARG(4)
++	// x is ±inf
++15:	fstp	%st(0)		// y
++	testb	$2, %dh
++	jz	16f		// jump if x == +inf
++
++	// fistpll raises invalid exception for |y| >= 1L<<63, but y
++	// may be odd unless we know |y| >= 1L<<64.
++	fldl	MO(p64)		// 1L<<64 : y
++	fld	%st(1)		// y : 1L<<64 : y
++	fabs			// |y| : 1L<<64 : y
++	KNC_FCOMI fcomp, %st(1)	// 1L<<64 : y
++	fstp	%st(0)		// y
++	jnc	16f
++	fldl	MO(p63)		// p63 : y
++	fxch			// y : p63
++	fprem			// y%p63 : p63
++	fstp	%st(1)		// y%p63
++
++	// We must find out whether y is an odd integer.
++	fld	%st		// y : y
++	fistpll	-8(%rsp)	// y
++	fildll	-8(%rsp)	// int(y) : y
++	KNC_FCOMI fucomp, %st(1)
++	ffreep	%st		// <empty>
++	jne	17f
++
++	// OK, the value is an integer, but is it odd?
++	mov	-8(%rsp), %eax
++	mov	-4(%rsp), %edx
++	andb	$1, %al
++	jz	18f		// jump if not odd
++	// It's an odd integer.
++	shrl	$31, %edx
++#ifdef PIC
++	lea	minf_mzero(%rip),%rcx
++	fldl	(%rcx, %rdx, 8)
++#else
++	fldl	minf_mzero(,%rdx, 8)
++#endif
++	ret
++
++	.align ALIGNARG(4)
++16:	fcompl	MO(zero)
++	fnstsw
++	shrl	$5, %eax
++	andl	$8, %eax
++#ifdef PIC
++	lea	inf_zero(%rip),%rcx
++	fldl	(%rcx, %rax, 1)
++#else
++	fldl	inf_zero(,%rax, 1)
++#endif
++	ret
++
++	.align ALIGNARG(4)
++17:	shll	$30, %edx	// sign bit for y in right position
++18:	shrl	$31, %edx
++#ifdef PIC
++	lea	inf_zero(%rip),%rcx
++	fldl	(%rcx, %rdx, 8)
++#else
++	fldl	inf_zero(,%rdx, 8)
++#endif
++	ret
++
++	.align ALIGNARG(4)
++	// x is ±0
++20:	fstp	%st(0)		// y
++	testb	$2, %dl
++	jz	21f		// y > 0
++
++	// x is ±0 and y is < 0.  We must find out whether y is an odd integer.
++	testb	$2, %dh
++	jz	25f
++
++	// fistpll raises invalid exception for |y| >= 1L<<63, but y
++	// may be odd unless we know |y| >= 1L<<64.
++	fldl	MO(p64)		// 1L<<64 : y
++	fld	%st(1)		// y : 1L<<64 : y
++	fabs			// |y| : 1L<<64 : y
++	KNC_FCOMI fcomp, %st(1)	// 1L<<64 : y
++	fstp	%st(0)		// y
++	jnc	25f
++	fldl	MO(p63)		// p63 : y
++	fxch			// y : p63
++	fprem			// y%p63 : p63
++	fstp	%st(1)		// y%p63
++
++	fld	%st		// y : y
++	fistpll	-8(%rsp)	// y
++	fildll	-8(%rsp)	// int(y) : y
++	KNC_FCOMI fucomp, %st(1)
++	ffreep	%st		// <empty>
++	jne	26f
++
++	// OK, the value is an integer, but is it odd?
++	mov	-8(%rsp),%eax
++	mov	-4(%rsp),%edx
++	andb	$1, %al
++	jz	27f		// jump if not odd
++	// It's an odd integer.
++	// Raise divide-by-zero exception and get minus infinity value.
++	fldl	MO(one)
++	fdivl	MO(zero)
++	fchs
++	ret
++
++25:	fstp	%st(0)
++26:
++27:	// Raise divide-by-zero exception and get infinity value.
++	fldl	MO(one)
++	fdivl	MO(zero)
++	ret
++
++	.align ALIGNARG(4)
++	// x is ±0 and y is > 0.  We must find out whether y is an odd integer.
++21:	testb	$2, %dh
++	jz	22f
++
++	// fistpll raises invalid exception for |y| >= 1L<<63, but y
++	// may be odd unless we know |y| >= 1L<<64.
++	fldl	MO(p64)		// 1L<<64 : y
++	fxch			// y : 1L<<64
++	KNC_FCOMI fcom, %st(1)	// y : 1L<<64
++	fstp	%st(1)		// y
++	jnc	22f
++	fldl	MO(p63)		// p63 : y
++	fxch			// y : p63
++	fprem			// y%p63 : p63
++	fstp	%st(1)		// y%p63
++
++	fld	%st		// y : y
++	fistpll	-8(%rsp)	// y
++	fildll	-8(%rsp)	// int(y) : y
++	KNC_FCOMI fucomp, %st(1)
++	ffreep	%st		// <empty>
++	jne	23f
++
++	// OK, the value is an integer, but is it odd?
++	mov	-8(%rsp),%eax
++	mov	-4(%rsp),%edx
++	andb	$1, %al
++	jz	24f		// jump if not odd
++	// It's an odd integer.
++	fldl	MO(mzero)
++	ret
++
++22:	fstp	%st(0)
++23:
++24:	fldl	MO(zero)
++	ret
++
++END(__ieee754_powl)
++libm_alias_finite (__ieee754_powl, __powl)
+diff --git a/sysdeps/x86_64/64/knc/fpu/e_scalbl.S b/sysdeps/x86_64/64/knc/fpu/e_scalbl.S
+new file mode 100644
+index 00000000..20ab27c6
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/e_scalbl.S
+@@ -0,0 +1,97 @@
++/* Generated for Knights Corner from sysdeps/x86_64/fpu/e_scalbl.S: the CPU
++   (P54C-based) has no fcomi/fucomi, so each is replaced by fcom/fucom,
++   fnstsw %ax and sahf, which set ZF/PF/CF the same way.  %rax is saved
++   below the red zone.  */
++	.macro KNC_FCOMI insn, reg
++	leaq	-136(%rsp), %rsp
++	movq	%rax, (%rsp)
++	\insn	\reg
++	fnstsw	%ax
++	sahf
++	movq	(%rsp), %rax
++	leaq	136(%rsp), %rsp
++	.endm
++/*
++ * Public domain.
++ */
++
++#include <machine/asm.h>
++#include <libm-alias-finite.h>
++
++	.section .rodata
++
++	.align ALIGNARG(4)
++	.type zero_nan,@object
++zero_nan:
++	.double 0.0
++nan:	.byte 0, 0, 0, 0, 0, 0, 0xff, 0x7f
++	.byte 0, 0, 0, 0, 0, 0, 0, 0x80
++	.byte 0, 0, 0, 0, 0, 0, 0xff, 0x7f
++	ASM_SIZE_DIRECTIVE(zero_nan)
++
++
++#ifdef PIC
++# define MO(op) op##(%rip)
++#else
++# define MO(op) op
++#endif
++
++	.text
++ENTRY(__ieee754_scalbl)
++	fldt	24(%rsp)
++	fxam
++	fnstsw
++	fldt	8(%rsp)
++	andl	$0x4700, %eax
++	cmpl	$0x0700, %eax
++	je	1f
++	andl	$0x4500, %eax
++	cmpl	$0x0100, %eax
++	je	2f
++	fxam
++	fnstsw
++	andl	$0x4500, %eax
++	cmpl	$0x0100, %eax
++	je	2f
++	fld	%st(1)
++	frndint
++	KNC_FCOMI fcomp, %st(2)
++	jne	4f
++	fscale
++	fstp	%st(1)
++	ret
++
++	/* y is -inf */
++1:	fxam
++	fnstsw
++	movl	16(%rsp), %edx
++	shrl	$5, %eax
++	fstp	%st
++	fstp	%st
++	andl	$0x8000, %edx
++	andl	$0x0228, %eax
++	cmpl	$0x0028, %eax
++	je	4f
++	andl	$8, %eax
++	shrl	$11, %edx
++	addl	%edx, %eax
++#ifdef PIC
++	lea	zero_nan(%rip),%rdx
++	fldl	(%rdx,%rax,1)
++#else
++	fldl	zero_nan(%rax, 1)
++#endif
++	ret
++
++	/* The result is NaN; raise an exception for sNaN arguments.  */
++2:	faddp
++	ret
++
++	/* Return NaN and raise the invalid exception.  */
++4:	fstp	%st
++	fstp	%st
++	fldz
++	fdiv	%st
++	ret
++END(__ieee754_scalbl)
++libm_alias_finite (__ieee754_scalbl, __scalbl)
+diff --git a/sysdeps/x86_64/64/knc/fpu/math-inline-asm.h b/sysdeps/x86_64/64/knc/fpu/math-inline-asm.h
+new file mode 100644
+index 00000000..e5f3296d
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/math-inline-asm.h
+@@ -0,0 +1,41 @@
++/* Knights Corner (x86_64-linux-gnuknc): the CPU has an x87 FPU but no SSE,
++   so there is no MXCSR.  The x86_64 fenv code keeps the x87 control/status
++   words and MXCSR in step; here MXCSR is emulated from the x87 state, so
++   reads reflect x87 flags, masks and rounding and writes are no-ops (the
++   callers always update the x87 state themselves).  */
++#ifndef _MATH_INLINE_ASM_KNC
++#define _MATH_INLINE_ASM_KNC
++
++#define stmxcsr_inline_asm __knc_unused_stmxcsr_inline_asm
++#define ldmxcsr_inline_asm __knc_unused_ldmxcsr_inline_asm
++#define divss_inline_asm __knc_unused_divss_inline_asm
++#include <sysdeps/x86/fpu/math-inline-asm.h>
++#undef stmxcsr_inline_asm
++#undef ldmxcsr_inline_asm
++#undef divss_inline_asm
++
++static __always_inline void
++stmxcsr_inline_asm (unsigned int *mxcsr)
++{
++  unsigned short int cw, sw;
++  asm volatile ("fnstcw %0" : "=m" (cw));
++  asm volatile ("fnstsw %0" : "=m" (sw));
++  /* Flags: x87 SW bits 0-5 = MXCSR bits 0-5; masks: CW bits 0-5 = MXCSR
++     bits 7-12; rounding: CW bits 10-11 = MXCSR bits 13-14 (same coding).  */
++  *mxcsr = (sw & 0x3f) | ((cw & 0x3f) << 7) | (((cw >> 10) & 3) << 13);
++}
++
++static __always_inline void
++ldmxcsr_inline_asm (unsigned int *mxcsr)
++{
++  (void) mxcsr;
++}
++
++static __always_inline float
++divss_inline_asm (float x, float y)
++{
++  volatile float a = x, b = y;
++  return a / b;
++}
++
++#endif
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_fmax.c b/sysdeps/x86_64/64/knc/fpu/s_fmax.c
+new file mode 100644
+index 00000000..5e2b4d74
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_fmax.c
+@@ -0,0 +1,3 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <math-type-macros-double.h>
++#include <s_fmax_template.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_fmaxf.c b/sysdeps/x86_64/64/knc/fpu/s_fmaxf.c
+new file mode 100644
+index 00000000..417d0daa
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_fmaxf.c
+@@ -0,0 +1,3 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <math-type-macros-float.h>
++#include <s_fmax_template.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_fmaxl.c b/sysdeps/x86_64/64/knc/fpu/s_fmaxl.c
+new file mode 100644
+index 00000000..0adb4e6a
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_fmaxl.c
+@@ -0,0 +1,3 @@
++/* Knights Corner: no fcmov, use the generic C version.  */
++#include <math-type-macros-ldouble.h>
++#include <s_fmax_template.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_fmin.c b/sysdeps/x86_64/64/knc/fpu/s_fmin.c
+new file mode 100644
+index 00000000..89cc60a0
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_fmin.c
+@@ -0,0 +1,3 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <math-type-macros-double.h>
++#include <s_fmin_template.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_fminf.c b/sysdeps/x86_64/64/knc/fpu/s_fminf.c
+new file mode 100644
+index 00000000..46670067
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_fminf.c
+@@ -0,0 +1,3 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <math-type-macros-float.h>
++#include <s_fmin_template.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_fminl.c b/sysdeps/x86_64/64/knc/fpu/s_fminl.c
+new file mode 100644
+index 00000000..88f21db9
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_fminl.c
+@@ -0,0 +1,3 @@
++/* Knights Corner: no fcmov, use the generic C version.  */
++#include <math-type-macros-ldouble.h>
++#include <s_fmin_template.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_llrint.c b/sysdeps/x86_64/64/knc/fpu/s_llrint.c
+new file mode 100644
+index 00000000..4a326d8c
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_llrint.c
+@@ -0,0 +1,2 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <sysdeps/ieee754/dbl-64/s_llrint.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_llrintf.c b/sysdeps/x86_64/64/knc/fpu/s_llrintf.c
+new file mode 100644
+index 00000000..9c2a71ca
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_llrintf.c
+@@ -0,0 +1,2 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <sysdeps/ieee754/flt-32/s_llrintf.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_lrint.c b/sysdeps/x86_64/64/knc/fpu/s_lrint.c
+new file mode 100644
+index 00000000..452e0624
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_lrint.c
+@@ -0,0 +1,2 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <sysdeps/ieee754/dbl-64/s_lrint.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_lrintf.c b/sysdeps/x86_64/64/knc/fpu/s_lrintf.c
+new file mode 100644
+index 00000000..43d8eac9
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_lrintf.c
+@@ -0,0 +1,2 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <sysdeps/ieee754/flt-32/s_lrintf.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_signbit.c b/sysdeps/x86_64/64/knc/fpu/s_signbit.c
+new file mode 100644
+index 00000000..8e479bec
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_signbit.c
+@@ -0,0 +1,2 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <sysdeps/ieee754/dbl-64/s_signbit.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_signbitf.c b/sysdeps/x86_64/64/knc/fpu/s_signbitf.c
+new file mode 100644
+index 00000000..2789ec21
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_signbitf.c
+@@ -0,0 +1,2 @@
++/* Knights Corner: no SSE, use the generic C version.  */
++#include <sysdeps/ieee754/flt-32/s_signbitf.c>
+diff --git a/sysdeps/x86_64/64/knc/fpu/x86_64-math-asm.h b/sysdeps/x86_64/64/knc/fpu/x86_64-math-asm.h
+new file mode 100644
+index 00000000..a7f0ef8a
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/x86_64-math-asm.h
+@@ -0,0 +1,76 @@
++/* Knights Corner: generated from sysdeps/x86_64/fpu/x86_64-math-asm.h with
++   fcomip/fucomip replaced by fcomp/fucomp + fnstsw + sahf (no P6 FCOMI).  */
++/* Helper macros for x86_64 libm functions.
++   Copyright (C) 2015-2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#ifndef _X86_64_MATH_ASM_H
++#define _X86_64_MATH_ASM_H 1
++
++/* Define constants for the minimum value of a floating-point
++   type.  */
++#define DEFINE_LDBL_MIN					\
++	.section .rodata.cst16,"aM",@progbits,16;	\
++	.p2align 4;					\
++	.type ldbl_min,@object;				\
++ldbl_min:						\
++	.byte 0, 0, 0, 0, 0, 0, 0, 0x80, 0x1, 0;	\
++	.byte 0, 0, 0, 0, 0, 0;				\
++	.size ldbl_min, .-ldbl_min;
++
++/* Force an underflow exception if the given value (nonnegative or
++   NaN) is subnormal.  The relevant constant for the minimum of the
++   type must have been defined, the MO macro must have been defined
++   for access to memory operands, and, if PIC, the PIC register must
++   have been loaded.  */
++#define LDBL_CHECK_FORCE_UFLOW_NONNEG_NAN	\
++	fldt	MO(ldbl_min);			\
++	fld	%st(1);				\
++	leaq -136(%rsp), %rsp; movq %rax, (%rsp); fucomp %st(1); fnstsw %ax; sahf; movq (%rsp), %rax; leaq 136(%rsp), %rsp;			\
++	fstp	%st(0);				\
++	jnc 6464f;				\
++	fld	%st(0);				\
++	fmul	%st(0);				\
++	fstp	%st(0);				\
++6464:
++
++/* Likewise, but the argument is not a NaN.  */
++#define LDBL_CHECK_FORCE_UFLOW_NONNAN		\
++	fldt	MO(ldbl_min);			\
++	fld	%st(1);				\
++	fabs;					\
++	leaq -136(%rsp), %rsp; movq %rax, (%rsp); fcomp %st(1); fnstsw %ax; sahf; movq (%rsp), %rax; leaq 136(%rsp), %rsp;			\
++	fstp	%st(0);				\
++	jnc 6464f;				\
++	fld	%st(0);				\
++	fmul	%st(0);				\
++	fstp	%st(0);				\
++6464:
++
++/* Likewise, but the argument is nonnegative and not a NaN.  */
++#define LDBL_CHECK_FORCE_UFLOW_NONNEG		\
++	fldt	MO(ldbl_min);			\
++	fld	%st(1);				\
++	leaq -136(%rsp), %rsp; movq %rax, (%rsp); fcomp %st(1); fnstsw %ax; sahf; movq (%rsp), %rax; leaq 136(%rsp), %rsp;			\
++	fstp	%st(0);				\
++	jnc 6464f;				\
++	fld	%st(0);				\
++	fmul	%st(0);				\
++	fstp	%st(0);				\
++6464:
++
++#endif /* x86_64-math-asm.h.  */
+diff --git a/sysdeps/x86_64/64/knc/memchr.c b/sysdeps/x86_64/64/knc/memchr.c
+new file mode 100644
+index 00000000..4bb065a8
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memchr.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/memchr.c>
+diff --git a/sysdeps/x86_64/64/knc/memcmp.c b/sysdeps/x86_64/64/knc/memcmp.c
+new file mode 100644
+index 00000000..fbac6d75
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memcmp.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/memcmp.c>
+diff --git a/sysdeps/x86_64/64/knc/memcmpeq.c b/sysdeps/x86_64/64/knc/memcmpeq.c
+new file mode 100644
+index 00000000..f5f6b516
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memcmpeq.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/memcmpeq.c>
+diff --git a/sysdeps/x86_64/64/knc/memcpy.c b/sysdeps/x86_64/64/knc/memcpy.c
+new file mode 100644
+index 00000000..c06c2e91
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memcpy.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/memcpy.c>
+diff --git a/sysdeps/x86_64/64/knc/memcpy_chk.c b/sysdeps/x86_64/64/knc/memcpy_chk.c
+new file mode 100644
+index 00000000..0641df8a
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memcpy_chk.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <debug/memcpy_chk.c>
+diff --git a/sysdeps/x86_64/64/knc/memmove.c b/sysdeps/x86_64/64/knc/memmove.c
+new file mode 100644
+index 00000000..7a448cce
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memmove.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/memmove.c>
+diff --git a/sysdeps/x86_64/64/knc/memmove_chk.c b/sysdeps/x86_64/64/knc/memmove_chk.c
+new file mode 100644
+index 00000000..f085c0c6
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memmove_chk.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <debug/memmove_chk.c>
+diff --git a/sysdeps/x86_64/64/knc/mempcpy.c b/sysdeps/x86_64/64/knc/mempcpy.c
+new file mode 100644
+index 00000000..65c2905f
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/mempcpy.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/mempcpy.c>
+diff --git a/sysdeps/x86_64/64/knc/mempcpy_chk.c b/sysdeps/x86_64/64/knc/mempcpy_chk.c
+new file mode 100644
+index 00000000..14333abb
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/mempcpy_chk.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <debug/mempcpy_chk.c>
+diff --git a/sysdeps/x86_64/64/knc/memrchr.c b/sysdeps/x86_64/64/knc/memrchr.c
+new file mode 100644
+index 00000000..196c7011
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memrchr.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/memrchr.c>
+diff --git a/sysdeps/x86_64/64/knc/memset.c b/sysdeps/x86_64/64/knc/memset.c
+new file mode 100644
+index 00000000..d918ddad
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memset.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/memset.c>
+diff --git a/sysdeps/x86_64/64/knc/memset_chk.c b/sysdeps/x86_64/64/knc/memset_chk.c
+new file mode 100644
+index 00000000..c6104703
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/memset_chk.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <debug/memset_chk.c>
+diff --git a/sysdeps/x86_64/64/knc/rawmemchr.c b/sysdeps/x86_64/64/knc/rawmemchr.c
+new file mode 100644
+index 00000000..ff7801f9
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/rawmemchr.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/rawmemchr.c>
+diff --git a/sysdeps/x86_64/64/knc/stpcpy.c b/sysdeps/x86_64/64/knc/stpcpy.c
+new file mode 100644
+index 00000000..a4a4ac02
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/stpcpy.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/stpcpy.c>
+diff --git a/sysdeps/x86_64/64/knc/stpncpy.c b/sysdeps/x86_64/64/knc/stpncpy.c
+new file mode 100644
+index 00000000..18e90800
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/stpncpy.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/stpncpy.c>
+diff --git a/sysdeps/x86_64/64/knc/strcasecmp.c b/sysdeps/x86_64/64/knc/strcasecmp.c
+new file mode 100644
+index 00000000..59481be7
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strcasecmp.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strcasecmp.c>
+diff --git a/sysdeps/x86_64/64/knc/strcasecmp_l.c b/sysdeps/x86_64/64/knc/strcasecmp_l.c
+new file mode 100644
+index 00000000..4cc08eb5
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strcasecmp_l.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strcasecmp_l.c>
+diff --git a/sysdeps/x86_64/64/knc/strcat.c b/sysdeps/x86_64/64/knc/strcat.c
+new file mode 100644
+index 00000000..b3a27efb
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strcat.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strcat.c>
+diff --git a/sysdeps/x86_64/64/knc/strchr.c b/sysdeps/x86_64/64/knc/strchr.c
+new file mode 100644
+index 00000000..ebc5a7a9
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strchr.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strchr.c>
+diff --git a/sysdeps/x86_64/64/knc/strchrnul.c b/sysdeps/x86_64/64/knc/strchrnul.c
+new file mode 100644
+index 00000000..d39d4f92
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strchrnul.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strchrnul.c>
+diff --git a/sysdeps/x86_64/64/knc/strcmp.c b/sysdeps/x86_64/64/knc/strcmp.c
+new file mode 100644
+index 00000000..38f7d7fb
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strcmp.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strcmp.c>
+diff --git a/sysdeps/x86_64/64/knc/strcpy.c b/sysdeps/x86_64/64/knc/strcpy.c
+new file mode 100644
+index 00000000..4fe497d5
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strcpy.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strcpy.c>
+diff --git a/sysdeps/x86_64/64/knc/strcspn.c b/sysdeps/x86_64/64/knc/strcspn.c
+new file mode 100644
+index 00000000..a463ec0c
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strcspn.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strcspn.c>
+diff --git a/sysdeps/x86_64/64/knc/strlen.c b/sysdeps/x86_64/64/knc/strlen.c
+new file mode 100644
+index 00000000..ff15c5a6
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strlen.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strlen.c>
+diff --git a/sysdeps/x86_64/64/knc/strncase.c b/sysdeps/x86_64/64/knc/strncase.c
+new file mode 100644
+index 00000000..4965379a
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strncase.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strncase.c>
+diff --git a/sysdeps/x86_64/64/knc/strncase_l.c b/sysdeps/x86_64/64/knc/strncase_l.c
+new file mode 100644
+index 00000000..b7094678
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strncase_l.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strncase_l.c>
+diff --git a/sysdeps/x86_64/64/knc/strncat.c b/sysdeps/x86_64/64/knc/strncat.c
+new file mode 100644
+index 00000000..c69b877c
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strncat.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strncat.c>
+diff --git a/sysdeps/x86_64/64/knc/strncmp.c b/sysdeps/x86_64/64/knc/strncmp.c
+new file mode 100644
+index 00000000..d82d2b11
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strncmp.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strncmp.c>
+diff --git a/sysdeps/x86_64/64/knc/strncpy.c b/sysdeps/x86_64/64/knc/strncpy.c
+new file mode 100644
+index 00000000..3451e307
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strncpy.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strncpy.c>
+diff --git a/sysdeps/x86_64/64/knc/strnlen.c b/sysdeps/x86_64/64/knc/strnlen.c
+new file mode 100644
+index 00000000..9dfa3fd5
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strnlen.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strnlen.c>
+diff --git a/sysdeps/x86_64/64/knc/strpbrk.c b/sysdeps/x86_64/64/knc/strpbrk.c
+new file mode 100644
+index 00000000..36a25730
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strpbrk.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strpbrk.c>
+diff --git a/sysdeps/x86_64/64/knc/strrchr.c b/sysdeps/x86_64/64/knc/strrchr.c
+new file mode 100644
+index 00000000..a4b0fdfe
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strrchr.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strrchr.c>
+diff --git a/sysdeps/x86_64/64/knc/strspn.c b/sysdeps/x86_64/64/knc/strspn.c
+new file mode 100644
+index 00000000..3d6523d9
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/strspn.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <string/strspn.c>
+diff --git a/sysdeps/x86_64/64/knc/varshift.c b/sysdeps/x86_64/64/knc/varshift.c
+new file mode 100644
+index 00000000..511d6db5
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/varshift.c
+@@ -0,0 +1 @@
++/* Knights Corner: no SSE4 string functions, so no varshift table.  */
+diff --git a/sysdeps/x86_64/64/knc/wcschr.c b/sysdeps/x86_64/64/knc/wcschr.c
+new file mode 100644
+index 00000000..6c2b8de0
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wcschr.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <wcsmbs/wcschr.c>
+diff --git a/sysdeps/x86_64/64/knc/wcscmp.c b/sysdeps/x86_64/64/knc/wcscmp.c
+new file mode 100644
+index 00000000..f01ded3c
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wcscmp.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <wcsmbs/wcscmp.c>
+diff --git a/sysdeps/x86_64/64/knc/wcslen.c b/sysdeps/x86_64/64/knc/wcslen.c
+new file mode 100644
+index 00000000..9005be7f
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wcslen.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <wcsmbs/wcslen.c>
+diff --git a/sysdeps/x86_64/64/knc/wcsrchr.c b/sysdeps/x86_64/64/knc/wcsrchr.c
+new file mode 100644
+index 00000000..561c1796
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wcsrchr.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <wcsmbs/wcsrchr.c>
+diff --git a/sysdeps/x86_64/64/knc/wmemchr.c b/sysdeps/x86_64/64/knc/wmemchr.c
+new file mode 100644
+index 00000000..e98694b7
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wmemchr.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <wcsmbs/wmemchr.c>
+diff --git a/sysdeps/x86_64/64/knc/wmemcmp.c b/sysdeps/x86_64/64/knc/wmemcmp.c
+new file mode 100644
+index 00000000..a16c6497
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wmemcmp.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <wcsmbs/wmemcmp.c>
+diff --git a/sysdeps/x86_64/64/knc/wmemset.c b/sysdeps/x86_64/64/knc/wmemset.c
+new file mode 100644
+index 00000000..0c274029
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wmemset.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <wcsmbs/wmemset.c>
+diff --git a/sysdeps/x86_64/64/knc/wmemset_chk.c b/sysdeps/x86_64/64/knc/wmemset_chk.c
+new file mode 100644
+index 00000000..10e68556
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wmemset_chk.c
+@@ -0,0 +1,2 @@
++/* Knights Corner has no SSE: use the generic C version.  */
++#include <debug/wmemset_chk.c>
+diff --git a/sysdeps/x86_64/64/knc/wordcopy.c b/sysdeps/x86_64/64/knc/wordcopy.c
+new file mode 100644
+index 00000000..94167fa9
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/wordcopy.c
+@@ -0,0 +1,2 @@
++/* Knights Corner: generic memcpy/memmove need the real wordcopy helpers.  */
++#include <string/wordcopy.c>
+diff --git a/sysdeps/x86_64/preconfigure b/sysdeps/x86_64/preconfigure
+index 6e0b6d35..777eaec5 100644
+--- a/sysdeps/x86_64/preconfigure
++++ b/sysdeps/x86_64/preconfigure
+@@ -37,8 +37,24 @@ esac
+ fi
+ { printf "%s\n" "$as_me:${as_lineno-$LINENO}: result: $libc_cv_x32" >&5
+ printf "%s\n" "$libc_cv_x32" >&6; }
++  # Knights Corner (Xeon Phi x100): x86_64 without SSE, see -mknc-abi.
++  if test $libc_cv_x32 = no; then
++    cat > conftest.c <<_KNCEOF
++#ifndef __KNC_ABI__
++# error not knc
++#endif
++_KNCEOF
++    if ${CC-cc} -c conftest.c -o conftest.o >/dev/null 2>&1; then
++      libc_cv_knc=yes
++    else
++      libc_cv_knc=no
++    fi
++    rm -f conftest.c conftest.o
++  fi
+   if test $libc_cv_x32 = yes; then
+     machine=x86_64/x32
++  elif test "$libc_cv_knc" = yes; then
++    machine=x86_64/64/knc
+   else
+     machine=x86_64/64
+   fi
+diff --git a/sysdeps/x86_64/preconfigure.ac b/sysdeps/x86_64/preconfigure.ac
+index 600700ea..7a44bacf 100644
+--- a/sysdeps/x86_64/preconfigure.ac
++++ b/sysdeps/x86_64/preconfigure.ac
+@@ -11,8 +11,24 @@ x86_64)
+ [#ifndef __ILP32__
+ # error not x32
+ #endif], [], libc_cv_x32=yes, libc_cv_x32=no)])
++  # Knights Corner (Xeon Phi x100): x86_64 without SSE, see -mknc-abi.
++  if test $libc_cv_x32 = no; then
++    cat > conftest.c <<_KNCEOF
++#ifndef __KNC_ABI__
++# error not knc
++#endif
++_KNCEOF
++    if ${CC-cc} -c conftest.c -o conftest.o >/dev/null 2>&1; then
++      libc_cv_knc=yes
++    else
++      libc_cv_knc=no
++    fi
++    rm -f conftest.c conftest.o
++  fi
+   if test $libc_cv_x32 = yes; then
+     machine=x86_64/x32
++  elif test "$libc_cv_knc" = yes; then
++    machine=x86_64/64/knc
+   else
+     machine=x86_64/64
+   fi
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_nearbyint.c b/sysdeps/x86_64/64/knc/fpu/s_nearbyint.c
+new file mode 100644
+index 00000000..cb35c341
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_nearbyint.c
+@@ -0,0 +1,21 @@
++/* Knights Corner: frndint without the inexact exception, as in s_nearbyintl.S.  */
++#include <fenv.h>
++#define NO_MATH_REDIRECT
++#include <math.h>
++#include <libm-alias-double.h>
++
++double
++__nearbyint (double x)
++{
++  long double r = x;
++  fenv_t env;
++  asm ("fnstenv %1\n\t"
++       "frndint\n\t"
++       "fnstsw %%ax\n\t"
++       "andl $1, %%eax\n\t"
++       "orl %%eax, 4+%1\n\t"
++       "fldenv %1"
++       : "+t" (r), "=o" (env) : : "ax", "cc");
++  return r;
++}
++libm_alias_double (__nearbyint, nearbyint)
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_nearbyintf.c b/sysdeps/x86_64/64/knc/fpu/s_nearbyintf.c
+new file mode 100644
+index 00000000..84f62d30
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_nearbyintf.c
+@@ -0,0 +1,21 @@
++/* Knights Corner: frndint without the inexact exception, as in s_nearbyintl.S.  */
++#include <fenv.h>
++#define NO_MATH_REDIRECT
++#include <math.h>
++#include <libm-alias-float.h>
++
++float
++__nearbyintf (float x)
++{
++  long double r = x;
++  fenv_t env;
++  asm ("fnstenv %1\n\t"
++       "frndint\n\t"
++       "fnstsw %%ax\n\t"
++       "andl $1, %%eax\n\t"
++       "orl %%eax, 4+%1\n\t"
++       "fldenv %1"
++       : "+t" (r), "=o" (env) : : "ax", "cc");
++  return r;
++}
++libm_alias_float (__nearbyint, nearbyint)
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_rint.c b/sysdeps/x86_64/64/knc/fpu/s_rint.c
+new file mode 100644
+index 00000000..42f184b7
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_rint.c
+@@ -0,0 +1,14 @@
++/* Knights Corner: the generic code adds and subtracts 2^52, which rounds nothing
++   with the 64-bit precision of the x87.  */
++#define NO_MATH_REDIRECT
++#include <math.h>
++#include <libm-alias-double.h>
++
++double
++__rint (double x)
++{
++  long double r = x;
++  asm ("frndint" : "+t" (r));
++  return r;
++}
++libm_alias_double (__rint, rint)
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_rintf.c b/sysdeps/x86_64/64/knc/fpu/s_rintf.c
+new file mode 100644
+index 00000000..8ea054e4
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_rintf.c
+@@ -0,0 +1,14 @@
++/* Knights Corner: the generic code adds and subtracts 2^23, which rounds nothing
++   with the 64-bit precision of the x87.  */
++#define NO_MATH_REDIRECT
++#include <math.h>
++#include <libm-alias-float.h>
++
++float
++__rintf (float x)
++{
++  long double r = x;
++  asm ("frndint" : "+t" (r));
++  return r;
++}
++libm_alias_float (__rint, rint)
+diff --git a/sysdeps/x86_64/64/knc/fpu/e_acosh.c b/sysdeps/x86_64/64/knc/fpu/e_acosh.c
+new file mode 100644
+index 00000000..99ee5e28
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/e_acosh.c
+@@ -0,0 +1,13 @@
++/* Knights Corner: the generic code counts on results rounded to 53 bits, which
++   the x87 does not do, and is wrong for some arguments.  The long double
++   function is exact enough and no slower here.  */
++#include <math.h>
++#include <math_private.h>
++#include <libm-alias-finite.h>
++
++double
++__ieee754_acosh (double x)
++{
++  return __ieee754_acoshl (x);
++}
++libm_alias_finite (__ieee754_acosh, __acosh)
+diff --git a/sysdeps/x86_64/64/knc/fpu/e_atan2.c b/sysdeps/x86_64/64/knc/fpu/e_atan2.c
+new file mode 100644
+index 00000000..a80de73f
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/e_atan2.c
+@@ -0,0 +1,13 @@
++/* Knights Corner: the generic code counts on results rounded to 53 bits, which
++   the x87 does not do, and is wrong for some arguments.  The long double
++   function is exact enough and no slower here.  */
++#include <math.h>
++#include <math_private.h>
++#include <libm-alias-finite.h>
++
++double
++__ieee754_atan2 (double y, double x)
++{
++  return __ieee754_atan2l (y, x);
++}
++libm_alias_finite (__ieee754_atan2, __atan2)
+diff --git a/sysdeps/x86_64/64/knc/fpu/e_gamma_r.c b/sysdeps/x86_64/64/knc/fpu/e_gamma_r.c
+new file mode 100644
+index 00000000..8ae9166e
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/e_gamma_r.c
+@@ -0,0 +1,13 @@
++/* Knights Corner: the generic code counts on results rounded to 53 bits, which
++   the x87 does not do, and is wrong for some arguments.  The long double
++   function is exact enough and no slower here.  */
++#include <math.h>
++#include <math_private.h>
++#include <libm-alias-finite.h>
++
++double
++__ieee754_gamma_r (double x, int *signgamp)
++{
++  return __ieee754_gammal_r (x, signgamp);
++}
++libm_alias_finite (__ieee754_gamma_r, __gamma_r)
+diff --git a/sysdeps/x86_64/64/knc/fpu/e_lgamma_r.c b/sysdeps/x86_64/64/knc/fpu/e_lgamma_r.c
+new file mode 100644
+index 00000000..acf123c9
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/e_lgamma_r.c
+@@ -0,0 +1,13 @@
++/* Knights Corner: the generic code counts on results rounded to 53 bits, which
++   the x87 does not do, and is wrong for some arguments.  The long double
++   function is exact enough and no slower here.  */
++#include <math.h>
++#include <math_private.h>
++#include <libm-alias-finite.h>
++
++double
++__ieee754_lgamma_r (double x, int *signgamp)
++{
++  return __ieee754_lgammal_r (x, signgamp);
++}
++libm_alias_finite (__ieee754_lgamma_r, __lgamma_r)
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_asinh.c b/sysdeps/x86_64/64/knc/fpu/s_asinh.c
+new file mode 100644
+index 00000000..a3c68d1c
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_asinh.c
+@@ -0,0 +1,13 @@
++/* Knights Corner: the generic code counts on results rounded to 53 bits, which
++   the x87 does not do, and is wrong for some arguments.  The long double
++   function is exact enough and no slower here.  */
++#define NO_MATH_REDIRECT
++#include <math.h>
++#include <libm-alias-double.h>
++
++double
++__asinh (double x)
++{
++  return __asinhl (x);
++}
++libm_alias_double (__asinh, asinh)
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_atan.c b/sysdeps/x86_64/64/knc/fpu/s_atan.c
+new file mode 100644
+index 00000000..07b5b33e
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_atan.c
+@@ -0,0 +1,13 @@
++/* Knights Corner: the generic code counts on results rounded to 53 bits, which
++   the x87 does not do, and is wrong for some arguments.  The long double
++   function is exact enough and no slower here.  */
++#define NO_MATH_REDIRECT
++#include <math.h>
++#include <libm-alias-double.h>
++
++double
++__atan (double x)
++{
++  return __atanl (x);
++}
++libm_alias_double (__atan, atan)
+diff --git a/sysdeps/x86_64/64/knc/fpu/s_erfc.c b/sysdeps/x86_64/64/knc/fpu/s_erfc.c
+new file mode 100644
+index 00000000..504e36c5
+--- /dev/null
++++ b/sysdeps/x86_64/64/knc/fpu/s_erfc.c
+@@ -0,0 +1,13 @@
++/* Knights Corner: the generic code counts on results rounded to 53 bits, which
++   the x87 does not do, and is wrong for some arguments.  The long double
++   function is exact enough and no slower here.  */
++#define NO_MATH_REDIRECT
++#include <math.h>
++#include <libm-alias-double.h>
++
++double
++__erfc (double x)
++{
++  return __erfcl (x);
++}
++libm_alias_double (__erfc, erfc)

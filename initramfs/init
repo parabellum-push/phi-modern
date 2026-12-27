@@ -1,0 +1,42 @@
+#!/bin/sh
+# KNC card initramfs (busybox): MPSS card drivers, host link, shell.
+export PATH=/sbin:/bin:/usr/sbin:/usr/bin
+mount -t devtmpfs dev /dev; mount -t proc proc /proc; mount -t sysfs sys /sys
+mkdir -p /dev/pts /tmp /run; mount -t devpts devpts /dev/pts; mount -t tmpfs tmp /tmp
+log() { echo "<5>knc-init: $*" > /dev/kmsg; }
+CMD=$(cat /proc/cmdline)
+# the card has no RTC: the host passes its clock (knc-hostd.sh adds knc.time=EPOCH)
+for w in $CMD; do case $w in knc.time=*) date -s @${w#knc.time=} >/dev/null && log "clock set: $(date)" ;; esac; done
+for m in dma_module ringbuffer micscif mpssboot intel_micveth michvc knc_vblk micras; do
+	P=; for w in $CMD; do grep -qx "${w%%=*}" /lib/modules/$m.params 2>/dev/null && P="$P $w"; done
+	if insmod /lib/modules/$m.ko $P 2>/tmp/insmod.err; then log "insmod $m ok"
+	else log "insmod $m failed: $(cat /tmp/insmod.err)"; fi
+done
+hostname knc-mic0
+ifconfig lo 127.0.0.1 up
+ifconfig mic0 172.31.1.1 netmask 255.255.255.0 up && route add default gw 172.31.1.254
+log "mic0: $(ifconfig mic0 | grep -o 'inet addr:[0-9.]*')"
+echo 1 > /sys/class/micnotify/notify/host_notified 2>/dev/null && log "host notified"
+# booted by Intel's mpssd (no knc.time): ask the host (phi-card-time.socket)
+if [ "$(date +%Y)" -lt 2020 ]; then
+	for n in 1 2 3 4 5 6 7 8; do
+		T=$(nc -w 1 172.31.1.254 3737 </dev/null 2>/dev/null)
+		case $T in [1-9]*[0-9]) date -s @$T >/dev/null && log "clock set by the host: $(date) (try $n)"; break ;; esac
+		sleep 1
+	done
+fi
+case " $CMD " in *" knc.root=vda "*)
+	mkdir -p /newroot
+	if mount -t ext4 /dev/vda /newroot 2>/tmp/mnt.err && [ -x /newroot/sbin/init -o -L /newroot/sbin/init ]; then
+		log "switching to the root on /dev/vda"
+		[ -s /knc-authorized_keys ] && install -m 600 /knc-authorized_keys /dev/knc-authorized_keys
+		for d in dev proc sys; do mount --move /$d /newroot/$d 2>/dev/null || mount -o bind /$d /newroot/$d; done
+		exec switch_root /newroot /sbin/init
+	fi
+	log "no bootable root on /dev/vda ($(cat /tmp/mnt.err)), staying in the initramfs"
+	umount /newroot 2>/dev/null ;;
+esac
+echo 'root::0:0:root:/root:/bin/sh' > /etc/passwd
+mkdir -p /root
+telnetd -l /bin/sh && log "telnetd on 172.31.1.1:23"
+exec /sbin/init

@@ -1,0 +1,32 @@
+#!/bin/sh
+### BEGIN INIT INFO
+# Provides:          coi
+# Required-Start:    $remote_fs $syslog
+# Required-Stop:     $remote_fs $syslog
+# Default-Start:     2 3 4 5
+# Default-Stop:      0 1 6
+# Short-Description: Intel COI daemon, lets the host start programs (OpenCL) on this card
+### END INIT INFO
+# Programs run as micuser. The host's OpenCL runtime needs 2 MB pages: the limit below reserves nothing.
+# With too small a limit large OpenCL buffers hang without an error.
+D=/usr/bin/coi_daemon
+[ -x $D ] && [ -e /dev/mic/scif ] || exit 0
+case "$1" in
+start)
+	pidof coi_daemon >/dev/null && exit 0
+	chmod 755 /dev/mic; chmod 666 /dev/mic/scif
+	echo 3000 > /proc/sys/vm/nr_overcommit_hugepages
+	ulimit -l unlimited; ulimit -n 10240
+	echo "Starting Intel COI daemon: coi_daemon."
+	setsid $D --coiuser=micuser > /var/log/coi.log 2>&1 < /dev/null &
+	;;
+stop)
+	echo "Stopping Intel COI daemon: coi_daemon."
+	P=$(pidof coi_daemon) && kill $P
+	chmod 600 /dev/mic/scif; chmod 700 /dev/mic; echo 0 > /proc/sys/vm/nr_overcommit_hugepages
+	;;
+restart|force-reload) $0 stop; sleep 1; $0 start ;;
+status) pidof coi_daemon ;;
+*) echo "usage: $0 start|stop|restart|status"; exit 1 ;;
+esac
+exit 0

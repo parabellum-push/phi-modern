@@ -1,0 +1,41 @@
+#!/bin/sh
+# phi-opencl-setup [ARCHIVE.tgz]   install Intel's OpenCL runtime 14.2 from the file you provide
+# phi-opencl-setup --remove        remove it again
+# Intel does not allow others to pass this runtime on, so you have to get the file yourself and put it into /var/lib/phi-opencl.
+# This script checks it, shows Intel's licence and installs the files unmodified.
+set -eu
+SPOT=/var/lib/phi-opencl; NAME=opencl_runtime_14.2_x64_4.5.0.8.tgz
+SHA=2f89eed6e8e1ebfd7d22ea4a10cfc63cbe8ffb41445d78e98de02f99806d2aac
+D=/opt/intel/opencl-1.2-4.5.0.8; ICD=/etc/OpenCL/vendors/intel64.icd
+die() { echo "phi-opencl-setup: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run this as root"
+case "${1:-}" in
+--remove) rm -rf $D $ICD; rmdir /opt/intel 2>/dev/null || true; echo "Intel's OpenCL runtime removed"; exit 0 ;;
+-*) sed -n '2,5p' "$0"; exit 2 ;;
+esac
+FILE=${1:-$SPOT/$NAME}
+if [ -d $D ]; then echo "already installed in $D (--remove deletes it)"; exit 0; fi
+if [ ! -f "$FILE" ]; then
+	cat >&2 <<X
+Intel's OpenCL runtime is not there yet. Get this file and put it here:
+  $FILE
+  Intel OpenCL Runtime 14.2 for Linux x64 (August 2014), 90,422,360 bytes
+  SHA-256 $SHA
+Then run: phi-opencl-setup      (details: /usr/share/doc/phi-opencl/README.md)
+X
+	exit 3
+fi
+echo "$SHA  $FILE" | sha256sum -c --status - || die "$FILE is not the right file (SHA-256 differs), nothing installed"
+[ -t 0 ] || die "Intel's licence has to be accepted by a person: run this in a terminal"
+T=$(mktemp -d /var/tmp/phi-opencl.XXXXXX); trap 'rm -rf "$T"' EXIT; trap 'exit 1' INT TERM
+mkdir "$T/a" "$T/r"; tar -xzf "$FILE" -C "$T/a" --no-same-owner
+E=$(find "$T/a" -name EULA.txt | head -n1); [ -f "$E" ] || die "no EULA.txt in the archive"
+echo "Intel's licence follows (leave the pager with q)."; sleep 1; ${PAGER:-more} "$E" || true
+printf '\nDo you accept Intel'"'"'s licence? Type "accept" to install: '; read -r a; [ "$a" = accept ] || die "not accepted, nothing installed"
+for r in "$T"/a/*/rpm/opencl-1.2-*.rpm; do (cd "$T/r" && rpm2cpio "$r" | cpio -idm --quiet --no-absolute-filenames); done
+N=$T/r/opt/intel/opencl-1.2-4.5.0.8; [ -f "$N/lib64/libintelocl.so" ] && [ -f "$N/libmic/mic_server" ] || die "unexpected contents"
+# Debian's loader (ocl-icd) is used. Intel's own one is put aside, it would hide other OpenCL platforms.
+mkdir "$N/intel-loader"; mv "$N"/lib64/libOpenCL.so* "$N/intel-loader/"
+cp "$E" "$N/EULA.txt"; chown -R 0:0 "$N"; chmod -R u+rwX,go+rX,go-w "$N"
+mkdir -p /opt/intel /etc/OpenCL/vendors; mv "$N" $D; echo $D/lib64/libintelocl.so > $ICD
+echo "installed in $D. Test: phi-opencl-test"

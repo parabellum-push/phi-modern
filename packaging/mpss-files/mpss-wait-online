@@ -1,0 +1,32 @@
+#!/bin/sh
+# Wait until every coprocessor that mpssd boots by itself (BootOnStart is not
+# Disabled in /etc/mpss/micN.conf) is online.  mpss.service is "started" as
+# soon as mpssd runs, but a card needs another ~30 s to boot, and micrasd
+# exits ("No MIC device detected!") if it starts before then.
+# Usage: mpss-wait-online [timeout_seconds]   (default 240)
+limit=${1:-240}
+t=0
+while :; do
+	pending=
+	for d in /sys/class/mic/mic*; do
+		[ -e "$d/state" ] || continue
+		n=${d##*/}
+		if grep -qiE '^[[:space:]]*BootOnStart[[:space:]]+Disabled' "/etc/mpss/$n.conf" 2>/dev/null; then
+			continue
+		fi
+		s=$(cat "$d/state")
+		case $s in
+		online) ;;
+		"boot failed"|"reset failed"|lost|"no response")
+			echo "mpss-wait-online: $n is '$s'" >&2; exit 1 ;;
+		*) pending="$pending $n($s)" ;;
+		esac
+	done
+	[ -z "$pending" ] && exit 0
+	if [ $t -ge $limit ]; then
+		echo "mpss-wait-online: still waiting after ${limit}s:$pending" >&2
+		exit 1
+	fi
+	sleep 2
+	t=$((t + 2))
+done

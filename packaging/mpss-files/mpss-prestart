@@ -1,0 +1,29 @@
+#!/bin/sh
+# Things the RHEL/SUSE/Ubuntu init scripts relied on that Debian may lack.
+# micctrl only recognises the host as "ubuntu" when /etc/network exists.
+mkdir -p /etc/network /var/mpss /var/lock /var/crash/mic
+# /var/lock/mpss is mpssd's lock *file*; an earlier version of this script
+# made it a directory, which stops mpssd ("Error aquiring lockfile").
+[ -d /var/lock/mpss ] && rmdir /var/lock/mpss 2>/dev/null
+# micctrl writes "auto micN" into /etc/network/interfaces.  micN only exists
+# once the driver is loaded, so "auto" makes networking.service fail at
+# boot; "allow-hotplug" brings it up when it appears instead.
+if [ -f /etc/network/interfaces ] && grep -qE '^auto mic[0-9]+$' /etc/network/interfaces; then
+	sed -i -E 's/^auto (mic[0-9]+)$/allow-hotplug \1/' /etc/network/interfaces
+fi
+# micctrl only makes RSA/ECDSA host keys for the card (and tries RSA1/DSA,
+# which current OpenSSH cannot create).  Without a stored ED25519 key the
+# card's sshd (OpenSSH 7.4) makes a new one on every boot, and the host's ssh
+# then refuses the "changed" key.  Keep one per card so it stays the same.
+for d in /var/mpss/mic*/etc/ssh; do
+	[ -d "$d" ] || continue
+	if [ ! -f "$d/ssh_host_ed25519_key" ]; then
+		ssh-keygen -q -t ed25519 -N "" -C "" -f "$d/ssh_host_ed25519_key" &&
+		chmod 600 "$d/ssh_host_ed25519_key"
+	fi
+done
+# Add our card-side extras (sftp-server) to the shared card overlay.
+if [ -d /var/mpss/common ] && [ -d /usr/lib/mpss/card ]; then
+	cp -a /usr/lib/mpss/card/. /var/mpss/common/
+fi
+exit 0

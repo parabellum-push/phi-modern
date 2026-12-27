@@ -1,0 +1,3 @@
+::sysinit:/bin/true
+hvc0::respawn:/sbin/getty -n -l /bin/sh 115200 hvc0
+::ctrlaltdel:/sbin/reboot

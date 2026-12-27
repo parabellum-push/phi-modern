@@ -1,0 +1,6 @@
+[Unit]
+Description=Send the time to the Xeon Phi card
+[Service]
+ExecStart=/bin/date +%%s
+StandardOutput=socket
+DynamicUser=yes

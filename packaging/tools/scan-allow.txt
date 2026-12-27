@@ -1,0 +1,43 @@
+# scan-debs.sh allowlist: "package path" (files whose hits are known dead on KNC)
+# libgcc: _Float16/__bf16 helpers built with -msse2 by design; knc code cannot use those types
+libgcc-s1 /usr/lib/x86_64-linux-gnuknc/libgcc_s.so.1
+# libgfortran: matmul avx/avx2/avx512 variants behind __builtin_cpu_supports; fpu-387.h SSE behind has_sse()
+libgfortran5 /usr/lib/x86_64-linux-gnuknc/libgfortran.so.5.0.0
+# libstdc++: random_device rdrand/rdseed (+ cmov from the rdrand_step expansion) behind cpuid
+libstdc++6 /usr/lib/x86_64-linux-gnuknc/libstdc++.so.6.0.37
+libstdc++6-17-dbg /usr/lib/x86_64-linux-gnuknc/debug/libstdc++.so.6.0.37
+# glibc ld.so: _dl_runtime_profile_* (LD_AUDIT/profiling) and xsave trampolines, not selected on KNC
+libc6 /usr/lib/x86_64-linux-gnuknc/ld-linux-knc.so.2
+# glibc static ldconfig: xsave TLS-descriptor/trampoline paths as in ld.so (stmxcsr goes away with the glibc_knc3 rebuild)
+libc-bin /usr/sbin/ldconfig
+# gzip: gnulib crc-x86_64-pclmul behind __builtin_cpu_supports("pclmul"/"avx")
+gzip /usr/bin/gzip
+# bash-static: static glibc xsave TLS-descriptor/trampoline paths (as ldconfig)
+bash-static /usr/bin/bash-static
+# liblzma: CLMUL CRC (target attributes; gcc allows cmov wherever SSE is enabled) behind its cpuid check
+liblzma5 /usr/lib/x86_64-linux-gnuknc/liblzma.so.5.8.5
+# libzstd: huf_decompress_amd64.S (5 cmova) is assembled by cmake, but C code built with ZSTD_DISABLE_ASM never
+# references it (0 relocations to *_fast_asm_loop in libzstd.a, checked 2026-12-23)
+libzstd1 /usr/lib/x86_64-linux-gnuknc/libzstd.so.1.6.0
+# coreutils: AVX/PCLMUL variants behind __builtin_cpu_supports, which returns 0 for all of
+# them on the real card (build/cf/cpusup.c, 2026-12-23)
+coreutils /usr/bin/wc
+coreutils /usr/bin/cksum
+# libiberty sha1.c: SHA-NI version behind a cpuid check (sha1_choose_process_bytes)
+binutils-x86-64-linux-gnuknc /usr/bin/x86_64-linux-gnuknc-ld.bfd
+libctf-nobfd0 /usr/lib/x86_64-linux-gnuknc/libctf-nobfd.so.0.0.0
+libctf0 /usr/lib/x86_64-linux-gnuknc/libctf.so.0.0.0
+# gcc-17 for the card: libcpp lex.cc / libiberty sha1 / libstdc++ random_device, all behind cpuid checks
+cpp-17-x86-64-linux-gnuknc /usr/libexec/gcc/x86_64-linux-gnuknc/17/cc1
+cpp-17-x86-64-linux-gnuknc /usr/bin/x86_64-linux-gnuknc-cpp-17
+g++-17-x86-64-linux-gnuknc /usr/libexec/gcc/x86_64-linux-gnuknc/17/cc1plus
+g++-17-x86-64-linux-gnuknc /usr/libexec/gcc/x86_64-linux-gnuknc/17/g++-mapper-server
+g++-17-x86-64-linux-gnuknc /usr/bin/x86_64-linux-gnuknc-g++-17
+gcc-17-x86-64-linux-gnuknc /usr/libexec/gcc/x86_64-linux-gnuknc/17/collect2
+gcc-17-x86-64-linux-gnuknc /usr/libexec/gcc/x86_64-linux-gnuknc/17/lto1
+gcc-17-x86-64-linux-gnuknc /usr/libexec/gcc/x86_64-linux-gnuknc/17/lto-wrapper
+gcc-17-x86-64-linux-gnuknc /usr/bin/x86_64-linux-gnuknc-gcov-dump-17
+gcc-17-x86-64-linux-gnuknc /usr/bin/x86_64-linux-gnuknc-lto-dump-17
+gcc-17-x86-64-linux-gnuknc /usr/bin/x86_64-linux-gnuknc-gcov-tool-17
+gcc-17-x86-64-linux-gnuknc /usr/bin/x86_64-linux-gnuknc-gcov-17
+gcc-17-x86-64-linux-gnuknc /usr/bin/x86_64-linux-gnuknc-gcc-17

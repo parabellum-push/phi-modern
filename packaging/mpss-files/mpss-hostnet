@@ -1,0 +1,19 @@
+#!/bin/sh
+# Give the host end of the mic<N> virtual Ethernet its address, taken from
+# the StaticPair line micctrl wrote to /etc/mpss/micN.conf.  This is for
+# hosts where ifupdown does not manage micN (NetworkManager, networkd);
+# if the address is already there we do nothing.
+set -e
+dev="$1"
+conf="/etc/mpss/${dev}.conf"
+[ -r "$conf" ] || exit 0
+line=$(grep -E '^[[:space:]]*Network[[:space:]]+class=StaticPair' "$conf" | tail -n1)
+[ -n "$line" ] || exit 0
+hostip=$(echo "$line" | sed -n 's/.*hostip=\([0-9.]*\).*/\1/p')
+bits=$(echo "$line" | sed -n 's/.*netbits=\([0-9]*\).*/\1/p')
+mtu=$(echo "$line" | sed -n 's/.*mtu=\([0-9]*\).*/\1/p')
+[ -n "$hostip" ] || exit 0
+[ -n "$bits" ] || bits=24
+ip link set dev "$dev" up
+[ -n "$mtu" ] && ip link set dev "$dev" mtu "$mtu" 2>/dev/null || true
+ip -4 addr show dev "$dev" | grep -q "inet $hostip/" || ip addr add "$hostip/$bits" dev "$dev"

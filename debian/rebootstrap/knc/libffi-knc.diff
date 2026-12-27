@@ -1,0 +1,527 @@
+diff -ruN a/libffi-3.8.3/src/x86/ffi64.c b/libffi-3.8.3/src/x86/ffi64.c
+--- a/src/x86/ffi64.c
++++ b/src/x86/ffi64.c
+@@ -412,6 +412,25 @@
+   if (n == 0)
+     return 0;
+ 
++#ifdef __KNC_ABI__
++  /* Knights Corner ABI (x86_64-linux-gnuknc): no SSE registers; every
++     SSE-class eightbyte is passed and returned in general registers.  */
++  for (i = 0; i < n; ++i)
++    switch (classes[i])
++      {
++      case X86_64_SSESF_CLASS:
++	classes[i] = X86_64_INTEGERSI_CLASS;
++	break;
++      case X86_64_SSE_CLASS:
++      case X86_64_SSEDF_CLASS:
++      case X86_64_SSEUP_CLASS:
++	classes[i] = X86_64_INTEGER_CLASS;
++	break;
++      default:
++	break;
++      }
++#endif
++
+   ngpr = nsse = 0;
+   for (i = 0; i < n; ++i)
+     switch (classes[i])
+@@ -481,6 +500,9 @@
+   --*visits_left;
+   if (ty->type == FFI_TYPE_VECTOR)
+     {
++#ifdef __KNC_ABI__
++      return 1;			/* no vector registers in the knc ABI */
++#endif
+       if (ty->size == 16)
+ 	return 0;
+       if (ty->size == 8 && ty->elements[0]->type != FFI_TYPE_DOUBLE)
+@@ -578,10 +600,20 @@
+       flags = (sizeof(void *) == 4 ? UNIX64_RET_UINT32 : UNIX64_RET_INT64);
+       break;
+     case FFI_TYPE_FLOAT:
++#ifdef __KNC_ABI__
++      /* %eax, but store exactly 4 bytes: a float's return buffer need
++	 not be sizeof (ffi_arg) wide.  */
++      flags = UNIX64_RET_ST_RAX_RDX | (4 << UNIX64_SIZE_SHIFT);
++#else
+       flags = UNIX64_RET_XMM32;
++#endif
+       break;
+     case FFI_TYPE_DOUBLE:
++#ifdef __KNC_ABI__
++      flags = UNIX64_RET_INT64;	/* %rax */
++#else
+       flags = UNIX64_RET_XMM64;
++#endif
+       break;
+ #if FFI_TYPE_LONGDOUBLE != FFI_TYPE_DOUBLE
+     case FFI_TYPE_LONGDOUBLE:
+@@ -635,6 +667,9 @@
+       /* Only supported vectors reach here (vector_type_unsupported rejected
+ 	 the rest above): an 8-byte vector returns in the low half of %xmm0,
+ 	 a 16-byte vector fills %xmm0 (SSE + SSEUP).  */
++#ifdef __KNC_ABI__
++      return FFI_BAD_TYPEDEF;
++#endif
+       if (rtype_size == 8)
+ 	flags = UNIX64_RET_XMM64;
+       else if (rtype_size == 16)
+@@ -657,10 +692,18 @@
+ 	  flags = UNIX64_RET_ST_RAX_RDX | ((unsigned) rtype_size << UNIX64_SIZE_SHIFT);
+ 	  break;
+ 	case FFI_TYPE_FLOAT:
++#ifdef __KNC_ABI__
++	  flags = UNIX64_RET_INT64;
++#else
+ 	  flags = UNIX64_RET_XMM64;
++#endif
+ 	  break;
+ 	case FFI_TYPE_DOUBLE:
++#ifdef __KNC_ABI__
++	  flags = UNIX64_RET_ST_RAX_RDX | (16 << UNIX64_SIZE_SHIFT);
++#else
+ 	  flags = UNIX64_RET_ST_XMM0_XMM1 | (16 << UNIX64_SIZE_SHIFT);
++#endif
+ 	  break;
+ #if FFI_TYPE_LONGDOUBLE != FFI_TYPE_DOUBLE
+ 	case FFI_TYPE_LONGDOUBLE:
+@@ -976,6 +1019,9 @@
+ 
+   if (cif->abi != FFI_UNIX64)
+     return NULL;
++#ifdef __KNC_ABI__
++  return NULL;
++#endif
+ 
+   /* Reject arg types this cut doesn't encode; returns are handled by flags. */
+   for (i = 0; i < avn; i++)
+diff -ruN a/libffi-3.8.3/src/x86/unix64.S b/libffi-3.8.3/src/x86/unix64.S
+--- a/src/x86/unix64.S
++++ b/src/x86/unix64.S
+@@ -173,11 +173,19 @@
+ 	ret
+ E(L(store_table), UNIX64_RET_XMM32)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movd	%xmm0, (%rdi)
++#endif
+ 	ret
+ E(L(store_table), UNIX64_RET_XMM64)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movq	%xmm0, (%rdi)
++#endif
+ 	ret
+ E(L(store_table), UNIX64_RET_X87)
+ 	_CET_ENDBR
+@@ -194,11 +202,19 @@
+ 	jmp	L(s3)
+ E(L(store_table), UNIX64_RET_ST_RAX_XMM0)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movq	%xmm0, 8(%rsi)
++#endif
+ 	jmp	L(s2)
+ E(L(store_table), UNIX64_RET_ST_XMM0_XMM1)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movq	%xmm1, 8(%rsi)
++#endif
+ 	jmp	L(s3)
+ E(L(store_table), UNIX64_RET_ST_RAX_RDX)
+ 	_CET_ENDBR
+@@ -206,7 +222,11 @@
+ 	jmp	L(s2)
+ E(L(store_table), UNIX64_RET_XMM128)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movups	%xmm0, (%rdi)
++#endif
+ 	ret
+ 
+ 	.balign 8
+@@ -217,7 +237,11 @@
+ 	ret
+ 	.balign 8
+ L(s3):
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movq	%xmm0, (%rsi)
++#endif
+ 	shrl	$UNIX64_SIZE_SHIFT, %ecx
+ 	rep movsb
+ 	ret
+@@ -231,14 +255,46 @@
+ L(UW3):
+ 	/* cfi_restore_state */
+ L(load_sse):
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x30(%r10), %xmm0
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x40(%r10), %xmm1
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x50(%r10), %xmm2
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x60(%r10), %xmm3
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x70(%r10), %xmm4
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x80(%r10), %xmm5
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x90(%r10), %xmm6
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0xa0(%r10), %xmm7
++#endif
+ 	jmp	L(ret_from_load_sse)
+ 
+ L(UW4):
+@@ -264,14 +320,46 @@
+ 	movl	0xb0(%rax), %r10d	/* ssecount */
+ 	testl	%r10d, %r10d
+ 	jz	1f
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x30(%rax), %xmm0
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x40(%rax), %xmm1
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x50(%rax), %xmm2
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x60(%rax), %xmm3
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x70(%rax), %xmm4
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x80(%rax), %xmm5
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0x90(%rax), %xmm6
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	0xa0(%rax), %xmm7
++#endif
+ 1:
+ 	movq	0x00(%rax), %rdi
+ 	movq	0x08(%rax), %rsi
+@@ -413,14 +501,46 @@
+ L(UW6):
+ 	/* cfi_adjust_cfa_offset(ffi_closure_FS) */
+ 
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm0, ffi_closure_OFS_V+0x00(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm1, ffi_closure_OFS_V+0x10(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm2, ffi_closure_OFS_V+0x20(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm3, ffi_closure_OFS_V+0x30(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm4, ffi_closure_OFS_V+0x40(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm5, ffi_closure_OFS_V+0x50(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm6, ffi_closure_OFS_V+0x60(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm7, ffi_closure_OFS_V+0x70(%rsp)
++#endif
+ 	jmp	L(sse_entry1)
+ 
+ L(UW7):
+@@ -513,11 +633,19 @@
+ 	ret
+ E(L(load_table), UNIX64_RET_XMM32)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movd	(%rsi), %xmm0
++#endif
+ 	ret
+ E(L(load_table), UNIX64_RET_XMM64)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movq	(%rsi), %xmm0
++#endif
+ 	ret
+ E(L(load_table), UNIX64_RET_X87)
+ 	_CET_ENDBR
+@@ -534,11 +662,19 @@
+ 	jmp	L(l3)
+ E(L(load_table), UNIX64_RET_ST_RAX_XMM0)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movq	8(%rsi), %xmm0
++#endif
+ 	jmp	L(l2)
+ E(L(load_table), UNIX64_RET_ST_XMM0_XMM1)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movq	8(%rsi), %xmm1
++#endif
+ 	jmp	L(l3)
+ E(L(load_table), UNIX64_RET_ST_RAX_RDX)
+ 	_CET_ENDBR
+@@ -546,7 +682,11 @@
+ 	jmp	L(l2)
+ E(L(load_table), UNIX64_RET_XMM128)
+ 	_CET_ENDBR
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movups	(%rsi), %xmm0
++#endif
+ 	ret
+ 
+ 	.balign	8
+@@ -555,7 +695,11 @@
+ 	ret
+ 	.balign	8
+ L(l3):
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movq	(%rsi), %xmm0
++#endif
+ 	ret
+ 
+ L(la):	call	PLT(C(abort))
+@@ -574,14 +718,46 @@
+ L(UW13):
+ 	/* cfi_adjust_cfa_offset(ffi_closure_FS) */
+ 
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm0, ffi_closure_OFS_V+0x00(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm1, ffi_closure_OFS_V+0x10(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm2, ffi_closure_OFS_V+0x20(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm3, ffi_closure_OFS_V+0x30(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm4, ffi_closure_OFS_V+0x40(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm5, ffi_closure_OFS_V+0x50(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm6, ffi_closure_OFS_V+0x60(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqa	%xmm7, ffi_closure_OFS_V+0x70(%rsp)
++#endif
+ 	jmp	L(sse_entry2)
+ 
+ L(UW14):
+diff -ruN a/libffi-3.8.3/src/x86/win64.S b/libffi-3.8.3/src/x86/win64.S
+--- a/src/x86/win64.S
++++ b/src/x86/win64.S
+@@ -65,13 +65,29 @@
+ 
+ 	/* Load all slots into both general and xmm registers.  */
+ 	movq	(%rsp), %rcx
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	(%rsp), %xmm0
++#endif
+ 	movq	8(%rsp), %rdx
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	8(%rsp), %xmm1
++#endif
+ 	movq	16(%rsp), %r8
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	16(%rsp), %xmm2
++#endif
+ 	movq	24(%rsp), %r9
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	24(%rsp), %xmm3
++#endif
+ 
+ 	call	*16(%rbp)
+ 
+@@ -102,10 +118,18 @@
+ 	movq	%rax, (%r8)
+ 	epilogue
+ E(0b, FFI_TYPE_FLOAT)
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movss	%xmm0, (%r8)
++#endif
+ 	epilogue
+ E(0b, FFI_TYPE_DOUBLE)
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	%xmm0, (%r8)
++#endif
+ 	epilogue
+ // FFI_TYPE_LONGDOUBLE may be FFI_TYPE_DOUBLE but we need a different value here.
+ E(0b, FFI_TYPE_DOUBLE + 1)
+@@ -146,10 +170,18 @@
+ E(0b, FFI_TYPE_COMPLEX)
+ 	call	PLT(C(abort))
+ E(0b, FFI_TYPE_UINT128)
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqu	%xmm0, (%r8)
++#endif
+ 	epilogue
+ E(0b, FFI_TYPE_SINT128)
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movdqu	%xmm0, (%r8)
++#endif
+ 	epilogue
+ /* Win64 does not marshal vectors (ffi_prep_cif_core or, when built alongside
+    ffi64.c, ffi_prep_cif_machdep rejects them), but the FFI_TYPE_SMALL_STRUCT_*
+@@ -227,17 +259,37 @@
+ 	SEH(.seh_endprologue)
+ 
+ 	/* Save all sse arguments into the stack frame.  */
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	%xmm0, ffi_clo_OFF_X(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	%xmm1, ffi_clo_OFF_X+8(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	%xmm2, ffi_clo_OFF_X+16(%rsp)
++#endif
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd	%xmm3, ffi_clo_OFF_X+24(%rsp)
++#endif
+ 
+ 	leaq	ffi_clo_OFF_R(%rsp), %r9
+ 	call	PLT(C(ffi_closure_win64_inner))
+ 
+ 	/* Load the result into both possible result registers.  */
+ 	movq    ffi_clo_OFF_R(%rsp), %rax
++#ifdef __KNC_ABI__
++	ud2	/* knc: no SSE */
++#else
+ 	movsd   ffi_clo_OFF_R(%rsp), %xmm0
++#endif
+ 
+ 	addq	$ffi_clo_FS, %rsp
+ 	cfi_adjust_cfa_offset(-ffi_clo_FS)

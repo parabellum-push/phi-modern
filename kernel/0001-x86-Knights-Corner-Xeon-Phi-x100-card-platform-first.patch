@@ -1,0 +1,1031 @@
+From 0f8171ba48678572af6389cd6cf6f1f2788d9e73 Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Tue, 22 Dec 2026 19:19:14 +0000
+Subject: [PATCH 1/9] x86: Knights Corner (Xeon Phi x100) card platform, first
+ cut
+
+---
+ arch/x86/Kconfig                    |  15 +
+ arch/x86/Kconfig.cpu                |   2 +-
+ arch/x86/Kconfig.cpufeatures        |   6 +-
+ arch/x86/Makefile                   |   3 +
+ arch/x86/include/asm/apicdef.h      |   6 +
+ arch/x86/include/asm/barrier.h      |   5 +
+ arch/x86/include/asm/fpu/types.h    |   9 +
+ arch/x86/include/asm/io_apic.h      |   4 +-
+ arch/x86/include/asm/knc.h          |  35 +++
+ arch/x86/include/asm/tlbflush.h     |   5 +
+ arch/x86/kernel/apic/apic_flat_64.c |   5 +-
+ arch/x86/kernel/apic/io_apic.c      |  56 +++-
+ arch/x86/kernel/cpu/common.c        |   1 +
+ arch/x86/kernel/cpu/intel.c         |   9 +-
+ arch/x86/kernel/fpu/init.c          |  15 +-
+ arch/x86/kernel/fpu/legacy.h        |   6 +
+ arch/x86/kernel/head_64.S           |   2 +
+ arch/x86/kernel/platform-quirks.c   |   5 +
+ arch/x86/kernel/verify_cpu.S        |   7 +
+ arch/x86/platform/Makefile          |   1 +
+ arch/x86/platform/knc/Makefile      |   1 +
+ arch/x86/platform/knc/knc.c         | 427 ++++++++++++++++++++++++++++
+ 22 files changed, 609 insertions(+), 16 deletions(-)
+ create mode 100644 arch/x86/include/asm/knc.h
+ create mode 100644 arch/x86/platform/knc/Makefile
+ create mode 100644 arch/x86/platform/knc/knc.c
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 657107f97..dff1e8927 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -591,6 +591,21 @@ config X86_EXTENDED_PLATFORM
+ 
+ # This is an alphabetically sorted list of 64 bit extended platforms
+ # Please maintain the alphabetic order if and when there are additions
++config X86_KNC
++	bool "Intel Xeon Phi x100 (Knights Corner) coprocessor card"
++	depends on X86_64
++	depends on X86_EXTENDED_PLATFORM
++	depends on !PCI
++	select X86_LOCAL_APIC
++	select X86_IO_APIC
++	help
++	  Run Linux on the card of an Intel Xeon Phi x100 (Knights Corner,
++	  KNC) PCIe coprocessor. The KNC core is a 64-bit P54C derivative
++	  without CMOV, MMX, SSE, PGE, CLFLUSH or fences, with 9-bit local
++	  APIC IDs, no PC legacy hardware and SFI firmware tables. Needs a
++	  compiler with -march=knc (the x86_64-linux-gnuknc toolchain).
++	  The resulting kernel only runs on a KNC card.
++
+ config X86_NUMACHIP
+ 	bool "Numascale NumaChip"
+ 	depends on X86_64
+diff --git a/arch/x86/Kconfig.cpu b/arch/x86/Kconfig.cpu
+index 6e7a366f0..99038f7e6 100644
+--- a/arch/x86/Kconfig.cpu
++++ b/arch/x86/Kconfig.cpu
+@@ -285,7 +285,7 @@ config X86_CX8
+ # generates cmov.
+ config X86_CMOV
+ 	def_bool y
+-	depends on (MK7 || MPENTIUM4 || MPENTIUMM || MPENTIUMIII || MPENTIUMII || M686 || MVIAC3_2 || MVIAC7 || MCRUSOE || MEFFICEON || MATOM || MGEODE_LX || X86_64)
++	depends on (MK7 || MPENTIUM4 || MPENTIUMM || MPENTIUMIII || MPENTIUMII || M686 || MVIAC3_2 || MVIAC7 || MCRUSOE || MEFFICEON || MATOM || MGEODE_LX || (X86_64 && !X86_KNC))
+ 
+ config X86_MINIMUM_CPU_FAMILY
+ 	int
+diff --git a/arch/x86/Kconfig.cpufeatures b/arch/x86/Kconfig.cpufeatures
+index 09833c88f..1d0f35910 100644
+--- a/arch/x86/Kconfig.cpufeatures
++++ b/arch/x86/Kconfig.cpufeatures
+@@ -80,7 +80,7 @@ config X86_REQUIRED_FEATURE_PSE
+ 
+ config X86_REQUIRED_FEATURE_PGE
+ 	def_bool y
+-	depends on X86_64 && !PARAVIRT_XXL
++	depends on X86_64 && !X86_KNC && !PARAVIRT_XXL
+ 
+ config X86_REQUIRED_FEATURE_MSR
+ 	def_bool y
+@@ -92,11 +92,11 @@ config X86_REQUIRED_FEATURE_FXSR
+ 
+ config X86_REQUIRED_FEATURE_XMM
+ 	def_bool y
+-	depends on X86_64
++	depends on X86_64 && !X86_KNC
+ 
+ config X86_REQUIRED_FEATURE_XMM2
+ 	def_bool y
+-	depends on X86_64
++	depends on X86_64 && !X86_KNC
+ 
+ config X86_REQUIRED_FEATURE_LM
+ 	def_bool y
+diff --git a/arch/x86/Makefile b/arch/x86/Makefile
+index 01c848855..705ded8d0 100644
+--- a/arch/x86/Makefile
++++ b/arch/x86/Makefile
+@@ -168,6 +168,9 @@ ifdef CONFIG_X86_NATIVE_CPU
+ 
+         # generate_rust_target.rs handles Rust APX gating.
+         KBUILD_RUSTFLAGS += -Ctarget-cpu=native
++else ifdef CONFIG_X86_KNC
++        # Knights Corner: no CMOV/MMX/SSE; needs the knc toolchain
++        KBUILD_CFLAGS += -march=knc
+ else
+         KBUILD_CFLAGS += -march=x86-64 -mtune=generic
+         KBUILD_RUSTFLAGS += -Ctarget-cpu=x86-64 -Ztune-cpu=generic
+diff --git a/arch/x86/include/asm/apicdef.h b/arch/x86/include/asm/apicdef.h
+index bc125c442..397dee5d6 100644
+--- a/arch/x86/include/asm/apicdef.h
++++ b/arch/x86/include/asm/apicdef.h
+@@ -98,8 +98,14 @@
+ #define		APIC_DM_EXTINT		0x00700
+ #define		APIC_VECTOR_MASK	0x000FF
+ #define	APIC_ICR2	0x310
++#ifdef CONFIG_X86_KNC
++/* Knights Corner: 9-bit APIC IDs, ICR2 destination field is bits 31:16 */
++#define		GET_XAPIC_DEST_FIELD(x)	(((x) >> 16) & 0xFFFF)
++#define		SET_XAPIC_DEST_FIELD(x)	((x) << 16)
++#else
+ #define		GET_XAPIC_DEST_FIELD(x)	(((x) >> 24) & 0xFF)
+ #define		SET_XAPIC_DEST_FIELD(x)	((x) << 24)
++#endif
+ #define	APIC_LVTT	0x320
+ #define	APIC_LVTTHMR	0x330
+ #define	APIC_LVTPC	0x340
+diff --git a/arch/x86/include/asm/barrier.h b/arch/x86/include/asm/barrier.h
+index e0e59da15..952f45e78 100644
+--- a/arch/x86/include/asm/barrier.h
++++ b/arch/x86/include/asm/barrier.h
+@@ -18,6 +18,11 @@
+ 				       X86_FEATURE_XMM2) ::: "memory", "cc")
+ #define wmb() asm volatile(ALTERNATIVE("lock addl $0,-4(%%esp)", "sfence", \
+ 				       X86_FEATURE_XMM) ::: "memory", "cc")
++#elif defined(CONFIG_X86_KNC)
++/* Knights Corner has no SSE2 fences; a locked op orders everything. */
++#define __mb()	asm volatile("lock addl $0,-4(%%rsp)" ::: "memory", "cc")
++#define __rmb()	__mb()
++#define __wmb()	__mb()
+ #else
+ #define __mb()	asm volatile("mfence":::"memory")
+ #define __rmb()	asm volatile("lfence":::"memory")
+diff --git a/arch/x86/include/asm/fpu/types.h b/arch/x86/include/asm/fpu/types.h
+index 93e99d258..b50e816f9 100644
+--- a/arch/x86/include/asm/fpu/types.h
++++ b/arch/x86/include/asm/fpu/types.h
+@@ -69,7 +69,16 @@ struct fxregs_state {
+ } __attribute__((aligned(16)));
+ 
+ /* Default value for fxregs_state.mxcsr: */
++#ifdef CONFIG_X86_KNC
++/*
++ * Knights Corner: MXCSR is the VPU control/status register (VXCSR).
++ * Bits 7-12 must be zero and DUE (bit 21) must be one, else FXRSTOR #GPs.
++ */
++#define MXCSR_KNC_DUE		0x00200000
++#define MXCSR_DEFAULT		MXCSR_KNC_DUE
++#else
+ #define MXCSR_DEFAULT		0x1f80
++#endif
+ 
+ /* Copy both mxcsr & mxcsr_flags with a single u64 memcpy: */
+ #define MXCSR_AND_FLAGS_SIZE sizeof(u64)
+diff --git a/arch/x86/include/asm/io_apic.h b/arch/x86/include/asm/io_apic.h
+index 0d806513c..bfc42a09b 100644
+--- a/arch/x86/include/asm/io_apic.h
++++ b/arch/x86/include/asm/io_apic.h
+@@ -101,7 +101,7 @@ struct ioapic_domain_cfg;
+ extern int nr_ioapics;
+ 
+ extern int mpc_ioapic_id(int ioapic);
+-extern unsigned int mpc_ioapic_addr(int ioapic);
++extern u64 mpc_ioapic_addr(int ioapic);
+ 
+ /* # of MP IRQ source entries */
+ extern int mp_irq_entries;
+@@ -146,7 +146,7 @@ extern int mp_find_ioapic_pin(int ioapic, u32 gsi);
+ extern int mp_map_gsi_to_irq(u32 gsi, unsigned int flags,
+ 			     struct irq_alloc_info *info);
+ extern void mp_unmap_irq(int irq);
+-extern int mp_register_ioapic(int id, u32 address, u32 gsi_base,
++extern int mp_register_ioapic(int id, u64 address, u32 gsi_base,
+ 			      struct ioapic_domain_cfg *cfg);
+ extern int mp_unregister_ioapic(u32 gsi_base);
+ extern int mp_ioapic_registered(u32 gsi_base);
+diff --git a/arch/x86/include/asm/knc.h b/arch/x86/include/asm/knc.h
+new file mode 100644
+index 000000000..17a37bb80
+--- /dev/null
++++ b/arch/x86/include/asm/knc.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Intel Xeon Phi x100 (Knights Corner) card platform definitions.
++ */
++#ifndef _ASM_X86_KNC_H
++#define _ASM_X86_KNC_H
++
++#include <linux/types.h>
++
++/* SBOX MMIO (system interface box), 64 KiB, above 4 GiB */
++#define KNC_SBOX_BASE			0x08007D0000ULL
++#define KNC_SBOX_SIZE			0x10000
++
++#define SBOX_ELAPSED_TIME_LOW		0x1074
++#define SBOX_ELAPSED_TIME_HIGH		0x1078
++#define SBOX_THERMAL_STATUS_INTERRUPT	0x107C
++#define SBOX_APICICR0			0xA9D0
++#define SBOX_SCRATCH0			0xAB20
++/* KNC doorbell to the host (SDBIC1), used to report shutdown/restart */
++#define KNC_SBOX_SDBIC1			0xCC94
++#define KNC_SDBIC1_DBREQ		0x80000000
++
++#ifdef CONFIG_X86_KNC
++extern void __iomem *knc_sbox;
++void knc_early_setup(void);
++void knc_cpu_init(void);
++void knc_log_write(const char *s, unsigned int n);
++void knc_post(u64 code);
++#else
++static inline void knc_early_setup(void) { }
++static inline void knc_cpu_init(void) { }
++static inline void knc_post(u64 code) { }
++#endif
++
++#endif /* _ASM_X86_KNC_H */
+diff --git a/arch/x86/include/asm/tlbflush.h b/arch/x86/include/asm/tlbflush.h
+index 70098d448..f70a02f52 100644
+--- a/arch/x86/include/asm/tlbflush.h
++++ b/arch/x86/include/asm/tlbflush.h
+@@ -517,6 +517,11 @@ extern void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
+ 
+ static inline void __native_tlb_flush_global(unsigned long cr4)
+ {
++	if (IS_ENABLED(CONFIG_X86_KNC) || !(cr4 & X86_CR4_PGE)) {
++		/* No global pages (KNC has no PGE): a CR3 reload flushes all. */
++		native_write_cr3(__native_read_cr3());
++		return;
++	}
+ 	native_write_cr4(cr4 ^ X86_CR4_PGE);
+ 	native_write_cr4(cr4);
+ }
+diff --git a/arch/x86/kernel/apic/apic_flat_64.c b/arch/x86/kernel/apic/apic_flat_64.c
+index e0308d8c4..c524932ab 100644
+--- a/arch/x86/kernel/apic/apic_flat_64.c
++++ b/arch/x86/kernel/apic/apic_flat_64.c
+@@ -16,6 +16,9 @@
+ 
+ static u32 physflat_get_apic_id(u32 x)
+ {
++	/* Knights Corner: 9-bit APIC ID in bits 31:23 of the ID register */
++	if (IS_ENABLED(CONFIG_X86_KNC))
++		return (x >> 23) & 0x1FF;
+ 	return (x >> 24) & 0xFF;
+ }
+ 
+@@ -41,7 +44,7 @@ static struct apic apic_physflat __ro_after_init = {
+ 
+ 	.cpu_present_to_apicid		= default_cpu_present_to_apicid,
+ 
+-	.max_apic_id			= 0xFE,
++	.max_apic_id			= IS_ENABLED(CONFIG_X86_KNC) ? 0x1FE : 0xFE,
+ 	.get_apic_id			= physflat_get_apic_id,
+ 
+ 	.calc_dest_apicid		= apic_default_calc_apicid,
+diff --git a/arch/x86/kernel/apic/io_apic.c b/arch/x86/kernel/apic/io_apic.c
+index 7d7175d01..e4d8754d4 100644
+--- a/arch/x86/kernel/apic/io_apic.c
++++ b/arch/x86/kernel/apic/io_apic.c
+@@ -116,6 +116,8 @@ static struct ioapic {
+ 	struct ioapic_domain_cfg	irqdomain_cfg;
+ 	struct irq_domain		*irqdomain;
+ 	struct resource			*iomem_res;
++	/* full physical address (Knights Corner's IO-APIC is above 4G) */
++	u64				phys_addr;
+ } ioapics[MAX_IO_APICS];
+ 
+ #define mpc_ioapic_ver(ioapic_idx)	ioapics[ioapic_idx].mp_config.apicver
+@@ -125,9 +127,9 @@ int mpc_ioapic_id(int ioapic_idx)
+ 	return ioapics[ioapic_idx].mp_config.apicid;
+ }
+ 
+-unsigned int mpc_ioapic_addr(int ioapic_idx)
++u64 mpc_ioapic_addr(int ioapic_idx)
+ {
+-	return ioapics[ioapic_idx].mp_config.apicaddr;
++	return ioapics[ioapic_idx].phys_addr;
+ }
+ 
+ static inline struct mp_ioapic_gsi *mp_ioapic_gsi_routing(int ioapic_idx)
+@@ -268,6 +270,40 @@ static inline void io_apic_eoi(unsigned int apic, unsigned int vector)
+ 	writel(vector, &io_apic->eoi);
+ }
+ 
++#ifdef CONFIG_X86_KNC
++/*
++ * Knights Corner SBOX IO-APIC: registers are memory mapped directly
++ * (register N at offset 4*N, no index/data window), and the destination
++ * APIC ID of a redirection entry sits in bits 7:0 of the high word
++ * instead of bits 31:24. Translate here so the rest stays generic.
++ */
++#define KNC_IOAPIC_ENTRIES	25
++
++static inline bool knc_rte_high(unsigned int reg)
++{
++	return reg >= 0x11 && (reg & 1);
++}
++
++unsigned int native_io_apic_read(unsigned int apic, unsigned int reg)
++{
++	u32 __iomem *base = (u32 __iomem *)io_apic_base(apic);
++	u32 v = readl(base + reg);
++
++	if (knc_rte_high(reg))
++		v = (v & 0xFF) << 24;
++	return v;
++}
++
++static void io_apic_write(unsigned int apic, unsigned int reg,
++			  unsigned int value)
++{
++	u32 __iomem *base = (u32 __iomem *)io_apic_base(apic);
++
++	if (knc_rte_high(reg))
++		value = (value >> 24) & 0xFF;
++	writel(value, base + reg);
++}
++#else
+ unsigned int native_io_apic_read(unsigned int apic, unsigned int reg)
+ {
+ 	struct io_apic __iomem *io_apic = io_apic_base(apic);
+@@ -284,6 +320,7 @@ static void io_apic_write(unsigned int apic, unsigned int reg,
+ 	writel(reg, &io_apic->index);
+ 	writel(value, &io_apic->data);
+ }
++#endif
+ 
+ static struct IO_APIC_route_entry __ioapic_read_entry(int apic, int pin)
+ {
+@@ -2346,6 +2383,10 @@ static int io_apic_get_redir_entries(int ioapic)
+ 	guard(raw_spinlock_irqsave)(&ioapic_lock);
+ 	reg_01.raw = io_apic_read(ioapic, 1);
+ 
++#ifdef CONFIG_X86_KNC
++	/* the KNC version register misreports the entry count (HSD 4116936) */
++	return KNC_IOAPIC_ENTRIES;
++#endif
+ 	/*
+ 	 * The register returns the maximum index redir index supported,
+ 	 * which is one less than the total number of redir entries.
+@@ -2645,7 +2686,7 @@ static int bad_ioapic_register(int idx)
+ 	reg_02.raw = io_apic_read(idx, 2);
+ 
+ 	if (reg_00.raw == -1 && reg_01.raw == -1 && reg_02.raw == -1) {
+-		pr_warn("I/O APIC 0x%x registers return all ones, skipping!\n",
++		pr_warn("I/O APIC 0x%llx registers return all ones, skipping!\n",
+ 			mpc_ioapic_addr(idx));
+ 		return 1;
+ 	}
+@@ -2669,7 +2710,7 @@ static int find_free_ioapic_entry(void)
+  * @gsi_base:	base of GSI associated with the IOAPIC
+  * @cfg:	configuration information for the IOAPIC
+  */
+-int mp_register_ioapic(int id, u32 address, u32 gsi_base, struct ioapic_domain_cfg *cfg)
++int mp_register_ioapic(int id, u64 address, u32 gsi_base, struct ioapic_domain_cfg *cfg)
+ {
+ 	bool hotplug = !!ioapic_initialized;
+ 	struct mp_ioapic_gsi *gsi_cfg;
+@@ -2682,8 +2723,8 @@ int mp_register_ioapic(int id, u32 address, u32 gsi_base, struct ioapic_domain_c
+ 	}
+ 
+ 	for_each_ioapic(ioapic) {
+-		if (ioapics[ioapic].mp_config.apicaddr == address) {
+-			pr_warn("address 0x%x conflicts with IOAPIC%d\n", address, ioapic);
++		if (ioapics[ioapic].phys_addr == address) {
++			pr_warn("address 0x%llx conflicts with IOAPIC%d\n", address, ioapic);
+ 			return -EEXIST;
+ 		}
+ 	}
+@@ -2698,6 +2739,7 @@ int mp_register_ioapic(int id, u32 address, u32 gsi_base, struct ioapic_domain_c
+ 	ioapics[idx].mp_config.type = MP_IOAPIC;
+ 	ioapics[idx].mp_config.flags = MPC_APIC_USABLE;
+ 	ioapics[idx].mp_config.apicaddr = address;
++	ioapics[idx].phys_addr = address;
+ 
+ 	io_apic_set_fixmap(FIX_IO_APIC_BASE_0 + idx, address);
+ 	if (bad_ioapic_register(idx)) {
+@@ -2754,7 +2796,7 @@ int mp_register_ioapic(int id, u32 address, u32 gsi_base, struct ioapic_domain_c
+ 	/* Set nr_registers to mark entry present */
+ 	ioapics[idx].nr_registers = entries;
+ 
+-	pr_info("IOAPIC[%d]: apic_id %d, version %d, address 0x%x, GSI %d-%d\n",
++	pr_info("IOAPIC[%d]: apic_id %d, version %d, address 0x%llx, GSI %d-%d\n",
+ 		idx, mpc_ioapic_id(idx), mpc_ioapic_ver(idx), mpc_ioapic_addr(idx),
+ 		gsi_cfg->gsi_base, gsi_cfg->gsi_end);
+ 
+diff --git a/arch/x86/kernel/cpu/common.c b/arch/x86/kernel/cpu/common.c
+index a81c1a367..5ff1f2690 100644
+--- a/arch/x86/kernel/cpu/common.c
++++ b/arch/x86/kernel/cpu/common.c
+@@ -1186,6 +1186,7 @@ static const __initconst struct x86_cpu_id cpu_vuln_whitelist[] = {
+ 	VULNWL(ANY,	4, X86_MODEL_ANY,	NO_SPECULATION),
+ 	VULNWL(CENTAUR,	5, X86_MODEL_ANY,	NO_SPECULATION),
+ 	VULNWL(INTEL,	5, X86_MODEL_ANY,	NO_SPECULATION),
++	VULNWL(INTEL,	11, X86_MODEL_ANY,	NO_SPECULATION),	/* Knights Corner, in-order */
+ 	VULNWL(NSC,	5, X86_MODEL_ANY,	NO_SPECULATION),
+ 	VULNWL(VORTEX,	5, X86_MODEL_ANY,	NO_SPECULATION),
+ 	VULNWL(VORTEX,	6, X86_MODEL_ANY,	NO_SPECULATION),
+diff --git a/arch/x86/kernel/cpu/intel.c b/arch/x86/kernel/cpu/intel.c
+index 4297ceb2c..dd1402c3c 100644
+--- a/arch/x86/kernel/cpu/intel.c
++++ b/arch/x86/kernel/cpu/intel.c
+@@ -12,6 +12,7 @@
+ #include <linux/topology.h>
+ #endif
+ 
++#include <asm/knc.h>
+ #include <asm/bugs.h>
+ #include <asm/cpu_device_id.h>
+ #include <asm/cpufeature.h>
+@@ -334,7 +335,7 @@ static void early_init_intel(struct cpuinfo_x86 *c)
+ 	 * Adhere to the preference and program the Linux-defined fast
+ 	 * string flag and enhanced fast string capabilities accordingly.
+ 	 */
+-	if (c->x86_vfm >= INTEL_PENTIUM_M_DOTHAN) {
++	if (c->x86_vfm >= INTEL_PENTIUM_M_DOTHAN && c->x86 != 11) {
+ 		rdmsrq(MSR_IA32_MISC_ENABLE, misc_enable);
+ 		if (misc_enable & MSR_IA32_MISC_ENABLE_FAST_STRING) {
+ 			/* X86_FEATURE_ERMS is set based on CPUID */
+@@ -562,6 +563,12 @@ static void init_intel(struct cpuinfo_x86 *c)
+ {
+ 	early_init_intel(c);
+ 
++	if (IS_ENABLED(CONFIG_X86_KNC) && c->x86 == 11) {
++		/* Knights Corner: rep string microcode is slow (Intel's kernel) */
++		clear_cpu_cap(c, X86_FEATURE_REP_GOOD);
++		knc_cpu_init();
++	}
++
+ 	intel_workarounds(c);
+ 
+ 	init_intel_cacheinfo(c);
+diff --git a/arch/x86/kernel/fpu/init.c b/arch/x86/kernel/fpu/init.c
+index 0d33c217b..a49774eb4 100644
+--- a/arch/x86/kernel/fpu/init.c
++++ b/arch/x86/kernel/fpu/init.c
+@@ -22,7 +22,8 @@ static void fpu__init_cpu_generic(void)
+ 	unsigned long cr0;
+ 	unsigned long cr4_mask = 0;
+ 
+-	if (boot_cpu_has(X86_FEATURE_FXSR))
++	/* Knights Corner: FXSR without SSE; Intel's card kernel never set OSFXSR */
++	if (boot_cpu_has(X86_FEATURE_FXSR) && !IS_ENABLED(CONFIG_X86_KNC))
+ 		cr4_mask |= X86_CR4_OSFXSR;
+ 	if (boot_cpu_has(X86_FEATURE_XMM))
+ 		cr4_mask |= X86_CR4_OSXMMEXCPT;
+@@ -37,6 +38,15 @@ static void fpu__init_cpu_generic(void)
+ 
+ 	/* Flush out any pending x87 state: */
+ 	asm volatile ("fninit");
++
++#ifdef CONFIG_X86_KNC
++	{
++		/* DUE must be set before any FXSAVE/vector access (KNC erratum) */
++		unsigned int vxcsr = MXCSR_KNC_DUE;
++
++		asm volatile ("ldmxcsr %0" :: "m" (vxcsr));
++	}
++#endif
+ }
+ 
+ /*
+@@ -112,6 +122,9 @@ static void __init fpu__init_system_mxcsr(void)
+ 		 */
+ 		if (mask == 0)
+ 			mask = 0x0000ffbf;
++#ifdef CONFIG_X86_KNC
++		mask |= MXCSR_KNC_DUE;
++#endif
+ 	}
+ 	mxcsr_feature_mask &= mask;
+ }
+diff --git a/arch/x86/kernel/fpu/legacy.h b/arch/x86/kernel/fpu/legacy.h
+index 098f367bb..3d7b01f5d 100644
+--- a/arch/x86/kernel/fpu/legacy.h
++++ b/arch/x86/kernel/fpu/legacy.h
+@@ -63,6 +63,9 @@ static inline int fxsave_to_user_sigframe(struct fxregs_state __user *fx)
+ 
+ static inline void fxrstor(struct fxregs_state *fx)
+ {
++	/* DUE must stay set on KNC; only write when needed (init_fpstate is RO) */
++	if (IS_ENABLED(CONFIG_X86_KNC) && !(fx->mxcsr & MXCSR_DEFAULT))
++		fx->mxcsr |= MXCSR_DEFAULT;
+ 	if (IS_ENABLED(CONFIG_X86_32))
+ 		kernel_insn(fxrstor %[fx], "=m" (*fx), [fx] "m" (*fx));
+ 	else
+@@ -71,6 +74,9 @@ static inline void fxrstor(struct fxregs_state *fx)
+ 
+ static inline int fxrstor_safe(struct fxregs_state *fx)
+ {
++	/* DUE must stay set on KNC; only write when needed (init_fpstate is RO) */
++	if (IS_ENABLED(CONFIG_X86_KNC) && !(fx->mxcsr & MXCSR_DEFAULT))
++		fx->mxcsr |= MXCSR_DEFAULT;
+ 	if (IS_ENABLED(CONFIG_X86_32))
+ 		return kernel_insn_err(fxrstor %[fx], "=m" (*fx), [fx] "m" (*fx));
+ 	else
+diff --git a/arch/x86/kernel/head_64.S b/arch/x86/kernel/head_64.S
+index 7ed5520dd..3c6dd4c9e 100644
+--- a/arch/x86/kernel/head_64.S
++++ b/arch/x86/kernel/head_64.S
+@@ -226,11 +226,13 @@ SYM_INNER_LABEL(common_startup_64, SYM_L_LOCAL)
+ 	btsl	$X86_CR4_PSE_BIT, %ecx
+ 	movq	%rcx, %cr4
+ 
++#ifndef CONFIG_X86_KNC
+ 	/*
+ 	 * Set CR4.PGE to re-enable global translations.
+ 	 */
+ 	btsl	$X86_CR4_PGE_BIT, %ecx
+ 	movq	%rcx, %cr4
++#endif
+ 
+ #ifdef CONFIG_SMP
+ 	/*
+diff --git a/arch/x86/kernel/platform-quirks.c b/arch/x86/kernel/platform-quirks.c
+index b525fe6d6..afdc09bb6 100644
+--- a/arch/x86/kernel/platform-quirks.c
++++ b/arch/x86/kernel/platform-quirks.c
+@@ -5,6 +5,7 @@
+ 
+ #include <asm/setup.h>
+ #include <asm/bios_ebda.h>
++#include <asm/knc.h>
+ 
+ void __init x86_early_init_platform_quirks(void)
+ {
+@@ -30,6 +31,10 @@ void __init x86_early_init_platform_quirks(void)
+ 		break;
+ 	}
+ 
++	/* a CONFIG_X86_KNC kernel only runs on a Knights Corner card */
++	if (IS_ENABLED(CONFIG_X86_KNC))
++		knc_early_setup();
++
+ 	if (x86_platform.set_legacy_features)
+ 		x86_platform.set_legacy_features();
+ }
+diff --git a/arch/x86/kernel/verify_cpu.S b/arch/x86/kernel/verify_cpu.S
+index 37ad43792..92b76d3bc 100644
+--- a/arch/x86/kernel/verify_cpu.S
++++ b/arch/x86/kernel/verify_cpu.S
+@@ -59,6 +59,10 @@ SYM_FUNC_START_LOCAL(verify_cpu)
+ 	jb	.Lverify_cpu_no_longmode	# no cpuid 1
+ 
+ 	xor	%di,%di
++#ifdef CONFIG_X86_KNC
++	/* Knights Corner: no IA32_MISC_ENABLE MSR (rdmsr faults), no SSE */
++	jmp	.Lverify_cpu_check
++#endif
+ 	cmpl	$0x68747541,%ebx	# AuthenticAMD
+ 	jnz	.Lverify_cpu_noamd
+ 	cmpl	$0x69746e65,%edx
+@@ -119,6 +123,9 @@ SYM_FUNC_START_LOCAL(verify_cpu)
+ 	jnz     .Lverify_cpu_no_longmode
+ 
+ .Lverify_cpu_sse_test:
++#ifdef CONFIG_X86_KNC
++	jmp	.Lverify_cpu_sse_ok
++#endif
+ 	movl	$1,%eax
+ 	cpuid
+ 	andl	$SSE_MASK,%edx
+diff --git a/arch/x86/platform/Makefile b/arch/x86/platform/Makefile
+index 3ed03a255..5dda80782 100644
+--- a/arch/x86/platform/Makefile
++++ b/arch/x86/platform/Makefile
+@@ -12,3 +12,4 @@ obj-y	+= olpc/
+ obj-y	+= scx200/
+ obj-y	+= ts5500/
+ obj-y	+= uv/
++obj-y	+= knc/
+diff --git a/arch/x86/platform/knc/Makefile b/arch/x86/platform/knc/Makefile
+new file mode 100644
+index 000000000..5e4f829aa
+--- /dev/null
++++ b/arch/x86/platform/knc/Makefile
+@@ -0,0 +1 @@
++obj-$(CONFIG_X86_KNC)	+= knc.o
+diff --git a/arch/x86/platform/knc/knc.c b/arch/x86/platform/knc/knc.c
+new file mode 100644
+index 000000000..38f01376d
+--- /dev/null
++++ b/arch/x86/platform/knc/knc.c
+@@ -0,0 +1,427 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Intel Xeon Phi x100 (Knights Corner, KNC) coprocessor card platform.
++ *
++ * The card has no PC legacy hardware (no PIC, PIT, HPET, CMOS, port I/O
++ * devices, PCI or ACPI). The flash bootstrap describes CPUs and the IO-APIC
++ * with SFI tables, memory with the boot_params e820 map. Time comes from
++ * the TSC and the SBOX Elapsed Time Counter (ETC), events from the local
++ * APIC timer.
++ *
++ * Based on Intel's MPSS 3.8.6 card kernel (linux-2.6.38+mpss3.8.6:
++ * arch/x86/kernel/intelmic.c, mic_etc.c, drivers/sfi), GPL v2.
++ */
++
++#define pr_fmt(fmt) "knc: " fmt
++
++#include <linux/clocksource.h>
++#include <linux/console.h>
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/pm.h>
++#include <linux/reboot.h>
++#include <linux/string.h>
++
++#include <asm/apic.h>
++#include <asm/e820/api.h>
++#include <asm/i8259.h>
++#include <asm/io_apic.h>
++#include <asm/knc.h>
++#include <asm/mpspec.h>
++#include <asm/reboot.h>
++#include <asm/setup.h>
++#include <asm/smp.h>
++#include <asm/time.h>
++#include <asm/tsc.h>
++#include <asm/x86_init.h>
++
++/* ------------------------------------------------------------------ */
++/* Memory log, readable by the host through the PCIe aperture (BAR0).  */
++/* ------------------------------------------------------------------ */
++
++#define KNC_LOG_SIZE	(256 * 1024)
++#define KNC_LOG_MAGIC	0x4b4e434c4f47ULL	/* "KNCLOG" */
++
++/*
++ * The host tool finds this by symbol (System.map) and reads it through
++ * the aperture: physical = virtual - __START_KERNEL_map (+ phys_base).
++ */
++struct knc_log {
++	u64 magic;
++	u64 size;
++	u64 head;		/* total bytes ever written */
++	u64 post;		/* last progress code */
++	char buf[KNC_LOG_SIZE];
++} __aligned(PAGE_SIZE);
++
++struct knc_log knc_log = {
++	.magic = KNC_LOG_MAGIC,
++	.size = KNC_LOG_SIZE,
++};
++
++static DEFINE_RAW_SPINLOCK(knc_log_lock);
++
++void knc_log_write(const char *s, unsigned int n)
++{
++	unsigned long flags;
++	u64 head;
++
++	raw_spin_lock_irqsave(&knc_log_lock, flags);
++	head = knc_log.head;
++	while (n--)
++		knc_log.buf[head++ % KNC_LOG_SIZE] = *s++;
++	smp_wmb();
++	WRITE_ONCE(knc_log.head, head);
++	raw_spin_unlock_irqrestore(&knc_log_lock, flags);
++}
++
++void knc_post(u64 code)
++{
++	WRITE_ONCE(knc_log.post, code);
++}
++
++static void knc_con_write(struct console *con, const char *s, unsigned int n)
++{
++	knc_log_write(s, n);
++}
++
++static struct console knc_console = {
++	.name	= "kncmem",
++	.write	= knc_con_write,
++	.flags	= CON_PRINTBUFFER | CON_ANYTIME | CON_ENABLED,
++	.index	= -1,
++};
++
++/* ------------------------------------------------------------------ */
++/* SBOX                                                               */
++/* ------------------------------------------------------------------ */
++
++void __iomem *knc_sbox;
++EXPORT_SYMBOL_GPL(knc_sbox);
++
++/* ------------------------------------------------------------------ */
++/* Elapsed Time Counter: 64 bit, low 5 bits zero, 15.625 MHz           */
++/* ------------------------------------------------------------------ */
++
++#define ETC_TICK_RATE		15625000
++#define MAX_ETC_COMP		(ETC_TICK_RATE / 4 / 100)
++
++static int etc_comp;	/* host-measured PCIe SSC compensation, in Hz */
++
++static int __init set_etc_comp(char *str)
++{
++	long v;
++
++	if (kstrtol(str, 10, &v))
++		return 0;
++	etc_comp = clamp_t(long, v, -MAX_ETC_COMP, MAX_ETC_COMP);
++	return 1;
++}
++__setup("etc_comp=", set_etc_comp);
++
++static u64 knc_etc_read_raw(void __iomem *sbox)
++{
++	u32 hi1, lo, hi2;
++
++	do {
++		hi1 = readl(sbox + SBOX_ELAPSED_TIME_HIGH);
++		lo = readl(sbox + SBOX_ELAPSED_TIME_LOW);
++		hi2 = readl(sbox + SBOX_ELAPSED_TIME_HIGH);
++	} while (hi1 != hi2);
++	return ((u64)hi1 << 32 | lo) >> 5;
++}
++
++static u64 knc_etc_read(struct clocksource *cs)
++{
++	return knc_etc_read_raw(knc_sbox);
++}
++
++static struct clocksource clocksource_knc_etc = {
++	.name	= "knc_etc",
++	.rating	= 250,
++	.read	= knc_etc_read,
++	.mask	= CLOCKSOURCE_MASK(59),
++	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
++};
++
++/*
++ * TSC frequency: count TSC cycles over 20 ms of ETC time. Called from
++ * tsc_early_init(), before ioremap works, so map the ETC page early.
++ */
++static unsigned long __init knc_calibrate_tsc(void)
++{
++	void __iomem *p = early_ioremap(KNC_SBOX_BASE + (SBOX_ELAPSED_TIME_LOW & PAGE_MASK),
++					PAGE_SIZE);
++	void __iomem *sbox = p - (SBOX_ELAPSED_TIME_LOW & PAGE_MASK);
++	u64 rate = ETC_TICK_RATE + etc_comp;
++	u64 e0, e1, t0, t1, ticks = rate / 50;	/* 20 ms */
++	unsigned long khz;
++
++	e0 = knc_etc_read_raw(sbox);
++	t0 = rdtsc();
++	do {
++		e1 = knc_etc_read_raw(sbox);
++	} while (e1 - e0 < ticks);
++	t1 = rdtsc();
++	early_iounmap(p, PAGE_SIZE);
++
++	khz = div64_u64((t1 - t0) * rate, (e1 - e0) * 1000);
++	pr_info("TSC %lu kHz (ETC %llu Hz)\n", khz, rate);
++	return khz;
++}
++
++static void __init knc_timer_init(void)
++{
++	u32 t;
++
++	knc_sbox = ioremap(KNC_SBOX_BASE, KNC_SBOX_SIZE);
++	if (!knc_sbox) {
++		pr_err("cannot map SBOX\n");
++		return;
++	}
++
++	/* Clear the ETC freeze bit (bit 31 of the thermal status register) */
++	writel(0, knc_sbox + SBOX_THERMAL_STATUS_INTERRUPT);
++	t = readl(knc_sbox + SBOX_THERMAL_STATUS_INTERRUPT);
++	if (t & BIT(31))
++		pr_warn("ETC is frozen\n");
++
++	clocksource_register_hz(&clocksource_knc_etc, ETC_TICK_RATE + etc_comp);
++}
++
++/* ------------------------------------------------------------------ */
++/* SFI tables (CPUs and IO-APIC)                                      */
++/* ------------------------------------------------------------------ */
++
++struct sfi_table_header {
++	char	sig[4];
++	u32	len;
++	u8	rev;
++	u8	csum;
++	char	oem_id[6];
++	char	oem_table_id[8];
++} __packed;
++
++#define SFI_SYST_SEARCH_BEGIN	0x000E0000
++#define SFI_SYST_SEARCH_END	0x000FFFFF
++
++static u64 __init knc_find_syst(void)
++{
++	unsigned long len = SFI_SYST_SEARCH_END + 1 - SFI_SYST_SEARCH_BEGIN;
++	char *v = early_memremap(SFI_SYST_SEARCH_BEGIN, len);
++	u64 pa = 0;
++	unsigned long off;
++
++	if (!v)
++		return 0;
++	for (off = 0; off < len; off += 16) {
++		if (!memcmp(v + off, "SYST", 4)) {
++			pa = SFI_SYST_SEARCH_BEGIN + off;
++			break;
++		}
++	}
++	early_memunmap(v, len);
++	return pa;
++}
++
++static void *__init knc_map_table(u64 pa, u32 *len)
++{
++	struct sfi_table_header *h = early_memremap(pa, sizeof(*h));
++
++	*len = h->len;
++	early_memunmap(h, sizeof(*h));
++	if (*len < sizeof(*h) || *len > 64 * 1024)
++		return NULL;
++	return early_memremap(pa, *len);
++}
++
++static int knc_ncpus;
++
++static void __init knc_parse_sfi(void)
++{
++	struct sfi_table_header *syst, *t;
++	u32 slen, tlen;
++	u64 syst_pa, *ent;
++	int i, n, ioapics = 0;
++
++	/* the LAPIC is registered already; never let init_apic_mappings() redo it */
++	smp_found_config = 1;
++
++	syst_pa = knc_find_syst();
++	if (!syst_pa) {
++		pr_err("no SFI SYST table, running UP\n");
++		return;
++	}
++	syst = knc_map_table(syst_pa, &slen);
++	if (!syst)
++		return;
++	pr_info("SFI SYST at 0x%llx, %u bytes\n", syst_pa, slen);
++
++	n = (slen - sizeof(*syst)) / 8;
++	ent = (u64 *)(syst + 1);
++	for (i = 0; i < n; i++) {
++		u64 pa = ent[i];
++
++		t = knc_map_table(pa, &tlen);
++		if (!t)
++			continue;
++		pr_info("SFI %.4s at 0x%llx, %u bytes\n", t->sig, pa, tlen);
++
++		if (!memcmp(t->sig, "CPUS", 4)) {
++			u32 *id = (u32 *)(t + 1);
++			int j, cnt = (tlen - sizeof(*t)) / 4;
++
++			for (j = 0; j < cnt; j++)
++				topology_register_apic(id[j], CPU_ACPIID_INVALID, true);
++			knc_ncpus += cnt;
++		} else if (!memcmp(t->sig, "APIC", 4)) {
++			u64 *addr = (u64 *)(t + 1);
++			int j, cnt = (tlen - sizeof(*t)) / 8;
++			struct ioapic_domain_cfg cfg = {
++				.type = IOAPIC_DOMAIN_STRICT,
++				.ops = &mp_ioapic_irqdomain_ops,
++			};
++
++			for (j = 0; j < cnt; j++, ioapics++)
++				mp_register_ioapic(ioapics, addr[j], gsi_top, &cfg);
++		}
++		early_memunmap(t, tlen);
++	}
++	early_memunmap(syst, slen);
++
++	pr_info("%d CPUs, %d IO-APICs from SFI\n", knc_ncpus, ioapics);
++}
++
++static void __init knc_early_parse_smp_cfg(void)
++{
++	/* LAPIC at the architectural default, as on every KNC */
++	register_lapic_address(APIC_DEFAULT_PHYS_BASE);
++}
++
++/* ------------------------------------------------------------------ */
++/* Shutdown: tell the host through the SBOX doorbell                  */
++/* ------------------------------------------------------------------ */
++
++static void knc_notify_host(u16 state)
++{
++	if (!knc_sbox)
++		return;
++	writel(state | KNC_SDBIC1_DBREQ, knc_sbox + KNC_SBOX_SDBIC1);
++	pr_alert("told host: system state %u\n", state);
++}
++
++static void knc_halt(void)
++{
++	for (;;)
++		native_halt();
++}
++
++static void knc_power_off(void)
++{
++	native_machine_shutdown();
++	knc_notify_host(SYSTEM_POWER_OFF);
++	knc_halt();
++}
++
++static void knc_restart(char *cmd)
++{
++	native_machine_shutdown();
++	knc_notify_host(SYSTEM_RESTART);
++	knc_halt();
++}
++
++static void knc_emergency_restart(void)
++{
++	knc_notify_host(SYSTEM_RESTART);
++	knc_halt();
++}
++
++static unsigned char knc_get_nmi_reason(void)
++{
++	return 0;	/* no port 0x61 */
++}
++
++static void knc_get_wallclock(struct timespec64 *ts)
++{
++	ts->tv_sec = 0;
++	ts->tv_nsec = 0;
++}
++
++static int knc_set_wallclock(const struct timespec64 *ts)
++{
++	return -ENODEV;
++}
++
++/* ------------------------------------------------------------------ */
++/* Early setup, called from x86_early_init_platform_quirks()          */
++/* ------------------------------------------------------------------ */
++
++static void __init knc_arch_setup(void)
++{
++	register_console(&knc_console);
++	knc_post(0x20);
++	pr_info("Intel Xeon Phi (Knights Corner) card\n");
++}
++
++void __init knc_early_setup(void)
++{
++	knc_post(0x10);
++
++	x86_platform.legacy.i8042 = X86_LEGACY_I8042_PLATFORM_ABSENT;
++	x86_platform.legacy.rtc = 0;
++	x86_platform.legacy.warm_reset = 0;
++	x86_platform.legacy.reserve_bios_regions = 0;
++	x86_platform.legacy.devices.pnpbios = 0;
++
++	x86_init.resources.probe_roms = x86_init_noop;
++	x86_init.resources.reserve_resources = x86_init_noop;
++	x86_init.mpparse.find_mptable = x86_init_noop;
++	x86_init.mpparse.early_parse_smp_cfg = knc_early_parse_smp_cfg;
++	x86_init.mpparse.parse_smp_cfg = knc_parse_sfi;
++	x86_init.irqs.pre_vector_init = x86_init_noop;
++	x86_init.timers.timer_init = knc_timer_init;
++	x86_init.oem.arch_setup = knc_arch_setup;
++	x86_init.oem.banner = x86_init_noop;
++
++	x86_platform.calibrate_tsc = knc_calibrate_tsc;
++	x86_platform.calibrate_cpu = knc_calibrate_tsc;
++	x86_platform.get_wallclock = knc_get_wallclock;
++	x86_platform.set_wallclock = knc_set_wallclock;
++	x86_platform.get_nmi_reason = knc_get_nmi_reason;
++
++	/* head_64.S reads xAPIC IDs with an 8-bit layout: boot APs serially */
++	x86_cpuinit.parallel_bringup = false;
++
++	legacy_pic = &null_legacy_pic;
++
++	machine_ops.restart = knc_restart;
++	machine_ops.halt = knc_halt;
++	machine_ops.power_off = knc_power_off;
++	machine_ops.emergency_restart = knc_emergency_restart;
++	pm_power_off = knc_power_off;
++}
++
++/*
++ * Per-CPU setup from init_intel() for family 11: keep instruction cache
++ * snooping on (it is what Intel's kernel did unless "icache_snoop_off"),
++ * so no explicit icache flushes are needed for self-modifying code.
++ */
++#define KNC_MSR_CBOX_TR12	0x0000000e
++#define KNC_TR12_DIS_ICACHE_SNOOP	BIT(16)
++
++void knc_cpu_init(void)
++{
++	u64 v;
++
++	if (!rdmsrq_safe(KNC_MSR_CBOX_TR12, &v) && (v & KNC_TR12_DIS_ICACHE_SNOOP))
++		wrmsrq_safe(KNC_MSR_CBOX_TR12, v & ~KNC_TR12_DIS_ICACHE_SNOOP);
++}
++
++static int __init knc_report_post(void)
++{
++	knc_post(0x100);
++	return 0;
++}
++late_initcall(knc_report_post);
+-- 
+2.43.0
+

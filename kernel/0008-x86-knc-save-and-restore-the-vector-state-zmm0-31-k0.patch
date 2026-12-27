@@ -1,0 +1,232 @@
+From 8f0d1e5531d5edeccbdff49b91a4010591a4e066 Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Thu, 24 Dec 2026 18:21:14 +0000
+Subject: [PATCH 8/9] x86/knc: save and restore the vector state (zmm0-31,
+ k0-7)
+
+The FPU state becomes FXSAVE + Intel's vector area (2752 bytes, the layout of
+the 2.6.38 card kernel), for context switch, fork, exec and signal frames.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/x86/include/asm/fpu/types.h | 25 ++++++++++++
+ arch/x86/kernel/fpu/core.c       | 12 ++++++
+ arch/x86/kernel/fpu/init.c       |  5 +++
+ arch/x86/kernel/fpu/signal.c     | 15 ++++++++
+ arch/x86/platform/knc/Makefile   |  1 +
+ arch/x86/platform/knc/vpu.S      | 65 ++++++++++++++++++++++++++++++++
+ 6 files changed, 123 insertions(+)
+ create mode 100644 arch/x86/platform/knc/vpu.S
+
+diff --git a/arch/x86/include/asm/fpu/types.h b/arch/x86/include/asm/fpu/types.h
+index b50e816f9..8d8709664 100644
+--- a/arch/x86/include/asm/fpu/types.h
++++ b/arch/x86/include/asm/fpu/types.h
+@@ -375,7 +375,32 @@ struct xregs_state {
+  * to ensure that statically-allocated task_structs (just
+  * the init_task today) have enough space.
+  */
++#ifdef CONFIG_X86_KNC
++/*
++ * Knights Corner: FXSAVE image followed by the vector state.  Same layout as
++ * Intel's 2.6.38 card kernel (struct _xstate), also in the signal frame.
++ */
++struct knc_vpu_state {
++	u32			zmm[512];	/* 32 x 64 bytes */
++	u16			k[8];
++	u32			vxcsr;		/* copy; FXRSTOR loads mxcsr */
++	u32			reserved[27];
++} __aligned(64);
++
++struct knc_xregs_state {
++	struct fxregs_state	i387;
++	u8			header[64];	/* unused, kept for the layout */
++	struct knc_vpu_state	vpu;
++} __aligned(64);
++
++extern int knc_vpu_save(struct knc_vpu_state *vpu);
++extern int knc_vpu_restore(const struct knc_vpu_state *vpu);
++#endif
++
+ union fpregs_state {
++#ifdef CONFIG_X86_KNC
++	struct knc_xregs_state		knc;
++#endif
+ 	struct fregs_state		fsave;
+ 	struct fxregs_state		fxsave;
+ 	struct swregs_state		soft;
+diff --git a/arch/x86/kernel/fpu/core.c b/arch/x86/kernel/fpu/core.c
+index 09e83bed7..6319b62ae 100644
+--- a/arch/x86/kernel/fpu/core.c
++++ b/arch/x86/kernel/fpu/core.c
+@@ -148,6 +148,9 @@ void save_fpregs_to_fpstate(struct fpu *fpu)
+ 
+ 	if (likely(use_fxsr())) {
+ 		fxsave(&fpu->fpstate->regs.fxsave);
++#ifdef CONFIG_X86_KNC
++		knc_vpu_save(&fpu->fpstate->regs.knc.vpu);
++#endif
+ 		return;
+ 	}
+ 
+@@ -210,6 +213,9 @@ void restore_fpregs_from_fpstate(struct fpstate *fpstate, u64 mask)
+ 			fxrstor(&fpstate->regs.fxsave);
+ 		else
+ 			frstor(&fpstate->regs.fsave);
++#ifdef CONFIG_X86_KNC
++		knc_vpu_restore(&fpstate->regs.knc.vpu);
++#endif
+ 	}
+ }
+ 
+@@ -553,6 +559,9 @@ static inline void fpstate_init_fxstate(struct fpstate *fpstate)
+ {
+ 	fpstate->regs.fxsave.cwd = 0x37f;
+ 	fpstate->regs.fxsave.mxcsr = MXCSR_DEFAULT;
++#ifdef CONFIG_X86_KNC
++	fpstate->regs.knc.vpu.vxcsr = MXCSR_DEFAULT;
++#endif
+ }
+ 
+ /*
+@@ -807,6 +816,9 @@ static inline void restore_fpregs_from_init_fpstate(u64 features_mask)
+ 		fxrstor(&init_fpstate.regs.fxsave);
+ 	else
+ 		frstor(&init_fpstate.regs.fsave);
++#ifdef CONFIG_X86_KNC
++	knc_vpu_restore(&init_fpstate.regs.knc.vpu);
++#endif
+ 
+ 	pkru_write_default();
+ }
+diff --git a/arch/x86/kernel/fpu/init.c b/arch/x86/kernel/fpu/init.c
+index a49774eb4..5628209c4 100644
+--- a/arch/x86/kernel/fpu/init.c
++++ b/arch/x86/kernel/fpu/init.c
+@@ -200,7 +200,12 @@ static void __init fpu__init_system_xstate_size_legacy(void)
+ 	if (!cpu_feature_enabled(X86_FEATURE_FPU)) {
+ 		size = sizeof(struct swregs_state);
+ 	} else if (cpu_feature_enabled(X86_FEATURE_FXSR)) {
++#ifdef CONFIG_X86_KNC
++		BUILD_BUG_ON(sizeof(struct knc_xregs_state) != 2752);
++		size = sizeof(struct knc_xregs_state);
++#else
+ 		size = sizeof(struct fxregs_state);
++#endif
+ 		fpu_user_cfg.legacy_features = XFEATURE_MASK_FPSSE;
+ 	} else {
+ 		size = sizeof(struct fregs_state);
+diff --git a/arch/x86/kernel/fpu/signal.c b/arch/x86/kernel/fpu/signal.c
+index 33e1284bf..c0e1847d6 100644
+--- a/arch/x86/kernel/fpu/signal.c
++++ b/arch/x86/kernel/fpu/signal.c
+@@ -152,6 +152,14 @@ static inline int copy_fpregs_to_sigframe(struct xregs_state __user *buf, u32 pk
+ 	if (use_xsave())
+ 		return xsave_to_user_sigframe(buf, pkru);
+ 
++#ifdef CONFIG_X86_KNC
++	{
++		struct knc_xregs_state *x = (__force struct knc_xregs_state *)buf;
++		int err = fxsave_to_user_sigframe((struct fxregs_state __user *) buf);
++
++		return err ? err : knc_vpu_save(&x->vpu);
++	}
++#endif
+ 	if (use_fxsr())
+ 		return fxsave_to_user_sigframe((struct fxregs_state __user *) buf);
+ 	else
+@@ -255,6 +263,13 @@ static int __restore_fpregs_from_user(void __user *buf, u64 ufeatures,
+ 		if (!ret && unlikely(init_bv))
+ 			os_xrstor(&init_fpstate, init_bv);
+ 		return ret;
++#ifdef CONFIG_X86_KNC
++	} else if (use_fxsr()) {
++		struct knc_xregs_state *x = (__force struct knc_xregs_state *)buf;
++		int err = fxrstor_from_user_sigframe(buf);
++
++		return err ? err : knc_vpu_restore(&x->vpu);
++#endif
+ 	} else if (use_fxsr()) {
+ 		return fxrstor_from_user_sigframe(buf);
+ 	} else {
+diff --git a/arch/x86/platform/knc/Makefile b/arch/x86/platform/knc/Makefile
+index 5e4f829aa..232ebd991 100644
+--- a/arch/x86/platform/knc/Makefile
++++ b/arch/x86/platform/knc/Makefile
+@@ -1 +1,2 @@
+ obj-$(CONFIG_X86_KNC)	+= knc.o
++obj-y += vpu.o
+diff --git a/arch/x86/platform/knc/vpu.S b/arch/x86/platform/knc/vpu.S
+new file mode 100644
+index 000000000..35e5b97c9
+--- /dev/null
++++ b/arch/x86/platform/knc/vpu.S
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Knights Corner vector state: zmm0-31, k0-7 and VXCSR.
++ *
++ * int knc_vpu_save(struct knc_vpu_state *p)
++ * int knc_vpu_restore(const struct knc_vpu_state *p)
++ *
++ * p is 64-byte aligned and may be a user pointer.  Returns 0 or the trap
++ * number of the fault.  VXCSR is the same register as MXCSR, so FXRSTOR has
++ * already loaded it (with DUE set); only the saved copy is written here.
++ *
++ * The instructions are MVEX encoded, which binutils does not know (its zmm
++ * instructions are EVEX, #UD here), hence the bytes.
++ */
++#include <linux/linkage.h>
++#include <asm/asm.h>
++
++.macro VPU_INSN op:req v:req
++.Li\@:	.byte	0x62, 0xf1 ^ (\v & 0x10) ^ ((\v & 0x8) << 4), 0x78, 0x08
++	.byte	\op, 0x87 + ((\v & 7) << 3)
++	.long	\v * 64
++	_ASM_EXTABLE_TYPE(.Li\@, .Lfault, EX_TYPE_FAULT_MCE_SAFE)
++.endm
++
++.macro KSTORE k:req
++	.byte	0xc5, 0xf8, 0x93, 0xc8 + \k		/* kmov %k, %ecx */
++.Lk\@:	movw	%cx, 0x800 + 2 * \k(%rdi)
++	_ASM_EXTABLE_TYPE(.Lk\@, .Lfault, EX_TYPE_FAULT_MCE_SAFE)
++.endm
++
++.macro KLOAD k:req
++.Lk\@:	movzwl	0x800 + 2 * \k(%rdi), %ecx
++	.byte	0xc5, 0xf8, 0x92, 0xc1 + (\k << 3)	/* kmov %ecx, %k */
++	_ASM_EXTABLE_TYPE(.Lk\@, .Lfault, EX_TYPE_FAULT_MCE_SAFE)
++.endm
++
++	.text
++SYM_FUNC_START(knc_vpu_save)
++	.irp	v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++	VPU_INSN 0x29 \v				/* vmovapd %zmm, m512 */
++	.endr
++	.irp	k,0,1,2,3,4,5,6,7
++	KSTORE	\k
++	.endr
++.Lcsr:	stmxcsr	0x810(%rdi)
++	_ASM_EXTABLE_TYPE(.Lcsr, .Lfault, EX_TYPE_FAULT_MCE_SAFE)
++	xorl	%eax, %eax
++	RET
++SYM_FUNC_END(knc_vpu_save)
++
++SYM_FUNC_START(knc_vpu_restore)
++	.irp	v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
++	VPU_INSN 0x28 \v				/* vmovapd m512, %zmm */
++	.endr
++	.irp	k,0,1,2,3,4,5,6,7
++	KLOAD	\k
++	.endr
++	xorl	%eax, %eax
++	RET
++SYM_FUNC_END(knc_vpu_restore)
++
++SYM_CODE_START_LOCAL(knc_vpu_fault)
++.Lfault:						/* %eax = trap number */
++	RET
++SYM_CODE_END(knc_vpu_fault)
+-- 
+2.43.0
+

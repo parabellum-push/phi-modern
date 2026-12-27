@@ -1,0 +1,56 @@
+From e28612673fd092ad4d7c7ba7e90e2f9ebad04851 Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Tue, 22 Dec 2026 19:58:21 +0000
+Subject: [PATCH 3/9] x86/knc: constant TSC (fast AP bringup), no
+ ucode/platform-id MSRs
+
+---
+ arch/x86/include/asm/microcode.h |  3 +++
+ arch/x86/kernel/cpu/intel.c      | 10 ++++++++--
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/include/asm/microcode.h b/arch/x86/include/asm/microcode.h
+index 645e65ac1..6cd0b2e2b 100644
+--- a/arch/x86/include/asm/microcode.h
++++ b/arch/x86/include/asm/microcode.h
+@@ -66,6 +66,9 @@ static inline u32 intel_get_microcode_revision(void)
+ {
+ 	u32 rev, dummy;
+ 
++	if (IS_ENABLED(CONFIG_X86_KNC))	/* no MSR 0x8B on Knights Corner */
++		return 0;
++
+ 	native_wrmsrq(MSR_IA32_UCODE_REV, 0);
+ 
+ 	/* As documented in the SDM: Do a CPUID 1 here */
+diff --git a/arch/x86/kernel/cpu/intel.c b/arch/x86/kernel/cpu/intel.c
+index dd1402c3c..1465a1945 100644
+--- a/arch/x86/kernel/cpu/intel.c
++++ b/arch/x86/kernel/cpu/intel.c
+@@ -217,8 +217,8 @@ u32 intel_get_platform_id(void)
+ {
+ 	unsigned int val[2];
+ 
+-	if (x86_hypervisor_present)
+-		return 0;
++	if (x86_hypervisor_present || IS_ENABLED(CONFIG_X86_KNC))
++		return 0;	/* KNC: no MSR_IA32_PLATFORM_ID */
+ 
+ 	/*
+ 	 * This can be called early. Use CPUID directly instead of
+@@ -566,6 +566,12 @@ static void init_intel(struct cpuinfo_x86 *c)
+ 	if (IS_ENABLED(CONFIG_X86_KNC) && c->x86 == 11) {
+ 		/* Knights Corner: rep string microcode is slow (Intel's kernel) */
+ 		clear_cpu_cap(c, X86_FEATURE_REP_GOOD);
++		/*
++		 * One die, TSC ticks at the fixed boot clock (we do no P-state
++		 * changes): lets APs reuse CPU0's lpj instead of a 15-jiffy
++		 * calibrate_delay_direct() each (34 s for 227 APs at HZ=100).
++		 */
++		set_cpu_cap(c, X86_FEATURE_CONSTANT_TSC);
+ 		knc_cpu_init();
+ 	}
+ 
+-- 
+2.43.0
+

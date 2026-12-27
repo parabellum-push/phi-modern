@@ -1,0 +1,253 @@
+From c31d361fab4b44e84e367ea5e24ee49f8d78a854 Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Thu, 24 Dec 2026 20:03:45 +0000
+Subject: [PATCH 9/9] x86/knc: vector state in ptrace and core dumps, as
+ NT_X86_XSTATE
+
+The registers are those of AVX-512, so use its standard XSAVE layout (2696
+bytes, XCR0 0x2e7): unmodified gdb shows zmm0-31 and k0-7.  Also keep the
+legacy bytes for TZCNT, now that gas has the VEX form for this target.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/x86/include/asm/arch_hweight.h |  11 ++-
+ arch/x86/include/asm/bitops.h       |   8 +-
+ arch/x86/include/asm/fpu/types.h    |   3 +
+ arch/x86/kernel/fpu/regset.c        | 122 ++++++++++++++++++++++++++++
+ arch/x86/kernel/ptrace.c            |   3 +
+ 5 files changed, 144 insertions(+), 3 deletions(-)
+
+diff --git a/arch/x86/include/asm/arch_hweight.h b/arch/x86/include/asm/arch_hweight.h
+index b5982b94b..e1254c178 100644
+--- a/arch/x86/include/asm/arch_hweight.h
++++ b/arch/x86/include/asm/arch_hweight.h
+@@ -12,12 +12,19 @@
+ #define REG_OUT "a"
+ #endif
+ 
++/* Never patched in on Knights Corner (no such CPUID bit); its VEX form confuses objtool. */
++#ifdef CONFIG_X86_KNC
++#define X86_POPCNT(s)	"ud2"
++#else
++#define X86_POPCNT(s)	"popcnt" s " %[val], %[cnt]"
++#endif
++
+ static __always_inline unsigned int __arch_hweight32(unsigned int w)
+ {
+ 	unsigned int res;
+ 
+ 	asm_inline (ALTERNATIVE("call __sw_hweight32",
+-				"popcntl %[val], %[cnt]", X86_FEATURE_POPCNT)
++				X86_POPCNT("l"), X86_FEATURE_POPCNT)
+ 			 : [cnt] "=" REG_OUT (res), ASM_CALL_CONSTRAINT
+ 			 : [val] REG_IN (w));
+ 
+@@ -46,7 +53,7 @@ static __always_inline unsigned long __arch_hweight64(__u64 w)
+ 	unsigned long res;
+ 
+ 	asm_inline (ALTERNATIVE("call __sw_hweight64",
+-				"popcntq %[val], %[cnt]", X86_FEATURE_POPCNT)
++				X86_POPCNT("q"), X86_FEATURE_POPCNT)
+ 			 : [cnt] "=" REG_OUT (res), ASM_CALL_CONSTRAINT
+ 			 : [val] REG_IN (w));
+ 
+diff --git a/arch/x86/include/asm/bitops.h b/arch/x86/include/asm/bitops.h
+index c2ce213f2..79bba4bdb 100644
+--- a/arch/x86/include/asm/bitops.h
++++ b/arch/x86/include/asm/bitops.h
+@@ -242,7 +242,13 @@ arch_test_bit_acquire(unsigned long nr, const volatile unsigned long *addr)
+ 
+ static __always_inline __attribute_const__ unsigned long variable__ffs(unsigned long word)
+ {
+-	asm("tzcnt %1,%0"
++#ifdef CONFIG_X86_KNC
++	/* what TZCNT is here; gas has a VEX form for it that objtool cannot read */
++#define X86_TZCNT "rep; bsf"
++#else
++#define X86_TZCNT "tzcnt"
++#endif
++	asm(X86_TZCNT " %1,%0"
+ 		: "=r" (word)
+ 		: ASM_INPUT_RM (word));
+ 	return word;
+diff --git a/arch/x86/include/asm/fpu/types.h b/arch/x86/include/asm/fpu/types.h
+index 8d8709664..e344dc81f 100644
+--- a/arch/x86/include/asm/fpu/types.h
++++ b/arch/x86/include/asm/fpu/types.h
+@@ -393,6 +393,9 @@ struct knc_xregs_state {
+ 	struct knc_vpu_state	vpu;
+ } __aligned(64);
+ 
++/* NT_X86_XSTATE: standard XSAVE layout with AVX-512, see fpu/regset.c */
++#define KNC_UABI_XSTATE_SIZE	2696
++
+ extern int knc_vpu_save(struct knc_vpu_state *vpu);
+ extern int knc_vpu_restore(const struct knc_vpu_state *vpu);
+ #endif
+diff --git a/arch/x86/kernel/fpu/regset.c b/arch/x86/kernel/fpu/regset.c
+index 0986c2200..eb0f8e3e9 100644
+--- a/arch/x86/kernel/fpu/regset.c
++++ b/arch/x86/kernel/fpu/regset.c
+@@ -3,6 +3,7 @@
+  * FPU register's regset abstraction, for ptrace, core dumps, etc.
+  */
+ #include <linux/sched/task_stack.h>
++#include <linux/slab.h>
+ #include <linux/vmalloc.h>
+ 
+ #include <asm/fpu/api.h>
+@@ -127,9 +128,127 @@ int xfpregs_set(struct task_struct *target, const struct user_regset *regset,
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_X86_KNC
++/*
++ * The vector state of Knights Corner has the registers of AVX-512, so show it
++ * to debuggers and in core dumps as the standard XSAVE image with AVX-512
++ * (and PKRU, always 0, because tools know the layout by that combination).
++ */
++#define KNC_XCR0	(XFEATURE_MASK_FP | XFEATURE_MASK_SSE | XFEATURE_MASK_YMM | \
++			 XFEATURE_MASK_OPMASK | XFEATURE_MASK_ZMM_Hi256 |	\
++			 XFEATURE_MASK_Hi16_ZMM | XFEATURE_MASK_PKRU)
++
++struct knc_uabi_xstate {
++	struct fxregs_state	fx;		/* xmm0-15 */
++	u64			xfeatures;
++	u64			header[7];
++	u8			ymm_hi[16][16];
++	u8			unused[256];
++	u64			k[8];
++	u8			zmm_hi[16][32];
++	u8			zmm16[16][64];
++	u64			pkru;
++} __packed;
++static_assert(sizeof(struct knc_uabi_xstate) == KNC_UABI_XSTATE_SIZE);
++static_assert(offsetof(struct knc_uabi_xstate, k) == 1088);
++static_assert(offsetof(struct knc_uabi_xstate, zmm16) == 1664);
++
++static int knc_xstateregs_get(struct fpu *fpu, struct membuf to)
++{
++	struct knc_xregs_state *x = &fpu->fpstate->regs.knc;
++	struct knc_uabi_xstate *u;
++	int i;
++
++	u = kzalloc(sizeof(*u), GFP_KERNEL);
++	if (!u)
++		return -ENOMEM;
++
++	u->fx = x->i387;
++	/* XCR0 in the software-reserved bytes, as on any other CPU */
++	memset(u->fx.sw_reserved, 0, sizeof(u->fx.sw_reserved));
++	*(u64 *)u->fx.sw_reserved = KNC_XCR0;
++	u->xfeatures = KNC_XCR0;
++	for (i = 0; i < 16; i++) {
++		u8 *z = (u8 *)&x->vpu.zmm[i * 16];
++
++		memcpy((u8 *)u->fx.xmm_space + i * 16, z, 16);
++		memcpy(u->ymm_hi[i], z + 16, 16);
++		memcpy(u->zmm_hi[i], z + 32, 32);
++	}
++	memcpy(u->zmm16, &x->vpu.zmm[16 * 16], sizeof(u->zmm16));
++	for (i = 0; i < 8; i++)
++		u->k[i] = x->vpu.k[i];
++
++	membuf_write(&to, u, sizeof(*u));
++	kfree(u);
++	return 0;
++}
++
++static int knc_xstateregs_set(struct fpu *fpu, unsigned int pos, unsigned int count,
++			      const void *kbuf, const void __user *ubuf)
++{
++	struct knc_xregs_state *x = &fpu->fpstate->regs.knc;
++	struct knc_uabi_xstate *u;
++	int i, ret;
++
++	if (pos != 0 || count != sizeof(*u))
++		return -EFAULT;
++	u = kmalloc(sizeof(*u), GFP_KERNEL);
++	if (!u)
++		return -ENOMEM;
++	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, u, 0, -1);
++	if (ret)
++		goto out;
++	ret = -EINVAL;
++	if (u->xfeatures & ~KNC_XCR0)
++		goto out;
++	if ((u->xfeatures & XFEATURE_MASK_FPSSE) && (u->fx.mxcsr & ~mxcsr_feature_mask))
++		goto out;
++
++	/* A component without its bit is in its initial state: zero. */
++	if (!(u->xfeatures & XFEATURE_MASK_SSE))
++		memset(u->fx.xmm_space, 0, sizeof(u->fx.xmm_space));
++	if (!(u->xfeatures & XFEATURE_MASK_YMM))
++		memset(u->ymm_hi, 0, sizeof(u->ymm_hi));
++	if (!(u->xfeatures & XFEATURE_MASK_OPMASK))
++		memset(u->k, 0, sizeof(u->k));
++	if (!(u->xfeatures & XFEATURE_MASK_ZMM_Hi256))
++		memset(u->zmm_hi, 0, sizeof(u->zmm_hi));
++	if (!(u->xfeatures & XFEATURE_MASK_Hi16_ZMM))
++		memset(u->zmm16, 0, sizeof(u->zmm16));
++
++	fpu_force_restore(fpu);
++	if (!(u->xfeatures & XFEATURE_MASK_FP))
++		x->i387 = init_fpstate.regs.fxsave;
++	else
++		memcpy(&x->i387, &u->fx, offsetof(struct fxregs_state, xmm_space));
++	if (u->xfeatures & XFEATURE_MASK_FPSSE)
++		x->i387.mxcsr = u->fx.mxcsr;
++	for (i = 0; i < 16; i++) {
++		u8 *z = (u8 *)&x->vpu.zmm[i * 16];
++
++		memcpy(z, (u8 *)u->fx.xmm_space + i * 16, 16);
++		memcpy(z + 16, u->ymm_hi[i], 16);
++		memcpy(z + 32, u->zmm_hi[i], 32);
++	}
++	memcpy(&x->vpu.zmm[16 * 16], u->zmm16, sizeof(u->zmm16));
++	for (i = 0; i < 8; i++)
++		x->vpu.k[i] = u->k[i];
++	x->vpu.vxcsr = x->i387.mxcsr;
++	ret = 0;
++out:
++	kfree(u);
++	return ret;
++}
++#endif
++
+ int xstateregs_get(struct task_struct *target, const struct user_regset *regset,
+ 		struct membuf to)
+ {
++#ifdef CONFIG_X86_KNC
++	sync_fpstate(x86_task_fpu(target));
++	return knc_xstateregs_get(x86_task_fpu(target), to);
++#endif
+ 	if (!cpu_feature_enabled(X86_FEATURE_XSAVE))
+ 		return -ENODEV;
+ 
+@@ -147,6 +266,9 @@ int xstateregs_set(struct task_struct *target, const struct user_regset *regset,
+ 	struct xregs_state *tmpbuf = NULL;
+ 	int ret;
+ 
++#ifdef CONFIG_X86_KNC
++	return knc_xstateregs_set(fpu, pos, count, kbuf, ubuf);
++#endif
+ 	if (!cpu_feature_enabled(X86_FEATURE_XSAVE))
+ 		return -ENODEV;
+ 
+diff --git a/arch/x86/kernel/ptrace.c b/arch/x86/kernel/ptrace.c
+index 3dcadc13f..76383d171 100644
+--- a/arch/x86/kernel/ptrace.c
++++ b/arch/x86/kernel/ptrace.c
+@@ -1254,6 +1254,9 @@ static struct user_regset x86_64_regsets[] __ro_after_init = {
+ 	},
+ 	[REGSET64_XSTATE] = {
+ 		USER_REGSET_NOTE_TYPE(X86_XSTATE),
++#ifdef CONFIG_X86_KNC
++		.n		= KNC_UABI_XSTATE_SIZE / sizeof(u64),
++#endif
+ 		.size		= sizeof(u64),
+ 		.align		= sizeof(u64),
+ 		.active		= xstateregs_active,
+-- 
+2.43.0
+

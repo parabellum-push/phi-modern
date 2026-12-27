@@ -1,0 +1,20 @@
+[Unit]
+Description=Intel MPSS 3.8.6 - Xeon Phi (Knights Corner) coprocessor daemon
+Documentation=file:///usr/share/doc/mpss-host/README.Debian
+After=network-online.target nfs-server.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/sbin/modprobe mic
+ExecStartPre=/usr/lib/mpss/mpss-prestart
+# --local: stay in the foreground and log to stderr (the journal)
+ExecStart=/usr/sbin/mpssd --local
+# mpssd shuts the cards down cleanly on SIGQUIT
+KillSignal=SIGQUIT
+KillMode=process
+TimeoutStopSec=330
+ExecStopPost=-/usr/sbin/micctrl -w
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,111 @@
+#!/bin/sh
+# phi-card: let Intel's mpssd boot Debian on the first Xeon Phi (mic0). See phi-card help.
+set -eu
+L=/usr/lib/phi-card; V=/var/lib/phi-card; IMG=$V/mic0.img; RD=$V/initrd.cpio.gz; KEY=$V/ssh/id_ed25519
+C=/etc/mpss/mic0.conf; O=/etc/mpss/mic0.conf.intel; DI=/etc/systemd/system/mpss.service.d/phi-card.conf
+CARD=172.31.1.1; HOST=172.31.1.254
+die() { echo "phi-card: $*" >&2; exit 1; }
+say() { echo "phi-card: $*"; }
+root() { [ "$(id -u)" = 0 ] || die "run this as root"; }
+state() { cat /sys/class/mic/mic0/state 2>/dev/null || echo "no card"; }
+cssh() { ssh -x -q -i "$KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@$CARD "$@"; }
+
+usage() { cat <<X
+phi-card setup [--key FILE.pub]... [--size 8G] [--no-start]   create the card's disk, configure mpss, start the card
+phi-card on | off           boot Debian / Intel's own card system at the next start of mpss
+phi-card status             state of the card, COI and OpenCL
+phi-card wait               wait until the card and its COI daemon are up
+phi-card ssh [COMMAND]      log in to the card as root
+phi-card keys FILE.pub...   set the additional login keys (active after the next start of the card)
+phi-card reset-disk         delete the card's disk and make a new one (everything on the card is lost)
+X
+}
+
+check() {
+	modprobe mic 2>/dev/null || die "driver mic.ko does not load. See: dkms status; dmesg | tail"
+	[ -d /sys/class/mic/mic0 ] || die "no card found. Check 'Above 4G decoding' in the BIOS and: lspci | grep -i co-processor"
+	[ -e /sys/class/mic/mic1 ] && say "note: more than one card; only mic0 gets Debian" || true
+	if [ ! -f $C ]; then
+		say "making Intel's default configuration (messages about RSA1/DSA keys are normal)"
+		mkdir -p /etc/network; micctrl --initdefaults || true
+		[ -f $C ] || die "micctrl --initdefaults did not create $C"
+	fi
+	grep -q "micip=$CARD .*hostip=$HOST" $C || die "$C must use micip=$CARD hostip=$HOST: the card's system has these addresses built in"
+}
+mkdisk() {
+	[ ! -e $IMG ] || { say "keeping the existing disk $IMG"; return 0; }
+	say "creating the card's disk $IMG ($SIZE, sparse)"
+	T=$(mktemp -d $V/unpack.XXXXXX); trap 'rm -rf "$T"' EXIT
+	tar --numeric-owner -xpJf $L/rootfs.tar.xz -C "$T"
+	truncate -s "$SIZE" $IMG.new; mkfs.ext4 -q -F -L phi-debian -d "$T" $IMG.new
+	mv $IMG.new $IMG; chmod 600 $IMG; rm -rf "$T"; trap - EXIT
+}
+mkinitrd() {	# base image + a second archive with the login keys; the keys never get into the disk image
+	mkdir -p $V/ssh; chmod 700 $V/ssh
+	[ -s $KEY ] || ssh-keygen -q -t ed25519 -N '' -C phi-card -f $KEY
+	T=$(mktemp -d); { cat $KEY.pub; cat $V/ssh/extra.pub 2>/dev/null || true; } > "$T/knc-authorized_keys"; chmod 600 "$T/knc-authorized_keys"
+	(umask 077; { cat $L/knc-initrd.cpio.gz; (cd "$T" && echo knc-authorized_keys | cpio -o -H newc -R 0:0 --quiet | gzip -9n); } > $RD.new)
+	mv $RD.new $RD; rm -rf "$T"
+}
+addkeys() { : > $V/ssh/extra.pub; for f; do ssh-keygen -l -f "$f" >/dev/null || die "$f is not a public key"; cat "$f" >> $V/ssh/extra.pub; done; }
+on() {
+	[ -f $IMG ] && [ -f $RD ] || die "run 'phi-card setup' first"
+	[ -f $O ] || cp -a $C $O
+	grep -vE '^[[:space:]]*(OSimage|RootDevice|ExtraCommandLine|PowerManagement|Cgroup)[[:space:]]' $O > $C.new
+	cat >> $C.new <<X
+# --- phi-card: Debian on the card. 'phi-card off' restores $O
+OSimage $L/bzImage $L/System.map
+RootDevice StaticRamFS $RD
+ExtraCommandLine "knc.root=vda bdev_allow_write_mounted=1 printk.devkmsg=on"
+PowerManagement "cpufreq_off;corec6_off;pc3_off;pc6_off"
+X
+	mv $C.new $C
+	mkdir -p ${DI%/*}
+	printf '%s\n' '[Service]' "ExecStartPre=/bin/sh -c 'echo $IMG > /sys/class/mic/mic0/virtblk_file'" > $DI
+	systemctl daemon-reload; systemctl enable -q --now phi-card-time.socket
+	say "the card will boot Debian"
+}
+off() {
+	systemctl disable -q --now phi-card-time.socket 2>/dev/null || true
+	[ ! -f $O ] || mv $O $C
+	rm -f $DI; rmdir ${DI%/*} 2>/dev/null || true; systemctl daemon-reload
+	say "the card will boot Intel's own system"
+}
+waitup() {
+	/usr/lib/mpss/mpss-wait-online 180 || die "the card did not come up (state: $(state)). See: journalctl -u mpss"
+	n=0; until cssh -o ConnectTimeout=3 'pidof coi_daemon' >/dev/null 2>&1; do
+		n=$((n+1)); [ $n -lt 60 ] || die "the card is online, but its COI daemon does not answer. See: phi-card ssh cat /var/log/coi.log"; sleep 2
+	done
+	say "card online, COI daemon running"
+}
+
+cmd=${1:-help}; [ $# -eq 0 ] || shift
+case $cmd in
+setup)
+	root; SIZE=8G; START=1; KEYS=
+	while [ $# -gt 0 ]; do case $1 in
+		--key) [ -f "${2:-}" ] || die "--key needs a file"; KEYS="$KEYS
+$2"; shift 2 ;;
+		--size) SIZE=${2:?}; shift 2 ;; --no-start) START=; shift ;; *) usage; exit 2 ;; esac; done
+	check; mkdir -p $V/ssh; chmod 700 $V $V/ssh
+	if [ -n "$KEYS" ]; then oIFS=$IFS; IFS='
+'; set -f; addkeys $KEYS; set +f; IFS=$oIFS; fi
+	mkdisk; mkinitrd; on
+	if [ -n "$START" ]; then systemctl enable -q mpss; say "starting the card (about a minute)"; systemctl restart mpss; waitup; fi ;;
+on) root; check; on; say "now: systemctl restart mpss" ;;
+off) root; off; say "now: systemctl restart mpss" ;;
+wait) root; waitup ;;
+keys) root; addkeys "$@"; mkinitrd; say "active after: systemctl restart mpss" ;;
+ssh) root; exec ssh -x -q -i $KEY -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@$CARD "$@" ;;
+reset-disk)
+	root; [ "$(state)" != online ] || die "stop the card first: systemctl stop mpss"
+	printf 'Delete %s and everything stored on the card? [yes/no] ' $IMG; read -r a; [ "$a" = yes ] || exit 1
+	rm -f $IMG; SIZE=${1:-8G}; mkdisk ;;
+status)
+	echo "card:    $(state)"
+	if grep -q phi-card $C 2>/dev/null; then DEB=1; echo "system:  Debian (phi-card)"; else DEB=; echo "system:  Intel's own"; fi
+	[ "$(id -u)" != 0 ] || [ -z "$DEB" ] || echo "COI:     $(cssh -o ConnectTimeout=3 'pidof coi_daemon >/dev/null && echo running || echo stopped' 2>/dev/null || echo 'no answer')"
+	[ -f /etc/OpenCL/vendors/intel64.icd ] && echo "OpenCL:  Intel runtime installed" || echo "OpenCL:  runtime missing, run phi-opencl-setup" ;;
+help|-h|--help) usage ;;
+*) usage; exit 2 ;;
+esac

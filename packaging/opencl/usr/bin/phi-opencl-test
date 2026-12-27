@@ -1,0 +1,6 @@
+#!/bin/sh
+# phi-opencl-test [--bench]: check results on the Xeon Phi, or measure its speed
+cd /usr/lib/phi-opencl || exit 1
+[ -f /etc/OpenCL/vendors/intel64.icd ] || { echo "Intel's runtime is missing: run phi-opencl-setup"; exit 1; }
+if [ "${1:-}" = --bench ]; then exec ./bench; fi
+if ./ocltest vadd.cl accel; then echo "PASS"; else echo "FAIL (is the card up? phi-card status)"; exit 1; fi

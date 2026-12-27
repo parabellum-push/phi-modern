@@ -1,0 +1,21 @@
+[Unit]
+Description=Intel MPSS micras (Xeon Phi RAS monitor)
+Documentation=file:///usr/share/doc/mpss-host/README.Debian
+# micras must start after the cards are up and stop before mpss stops them.
+Requires=mpss.service
+After=mpss.service
+PartOf=mpss.service
+
+[Service]
+Type=forking
+PIDFile=/run/micras.pid
+ExecStartPre=/usr/lib/mpss/mpss-wait-online
+ExecStart=/usr/bin/micrasd -daemon -maint
+Restart=on-failure
+RestartSec=30
+TimeoutStartSec=300
+
+[Install]
+# Pulled in by mpss.service rather than multi-user.target, so waiting for
+# the cards does not hold up boot.
+WantedBy=mpss.service

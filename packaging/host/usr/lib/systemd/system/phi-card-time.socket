@@ -1,0 +1,8 @@
+[Unit]
+Description=Clock for the Xeon Phi card (it has none of its own)
+[Socket]
+ListenStream=172.31.1.254:3737
+FreeBind=yes
+Accept=yes
+[Install]
+WantedBy=sockets.target

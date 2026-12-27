@@ -1,0 +1,1679 @@
+--- a/gas/config/tc-i386.c
++++ b/gas/config/tc-i386.c
+@@ -8232,9 +8232,17 @@
+     last_insn->kind = last_insn_other;
+ }
+ 
++#include "tc-i386-knc.c"
++
++/* IMCI instead of AVX-512 by default?  */
++static const bool knc_target = sizeof (TARGET_OS) >= sizeof ("gnuknc")
++  && !strcmp (TARGET_OS + sizeof (TARGET_OS) - sizeof ("gnuknc"), "gnuknc");
++
+ void
+ md_assemble (char *line)
+ {
++  if (knc_target && knc_assemble (line))
++    return;
+   i386_assemble (line);
+   current_templates.start = NULL;
+   memset (&pp, 0, sizeof (pp));
+--- a/gas/config/tc-i386-knc.c	1970-01-01 00:00:00.000000000 +0000
++++ b/gas/config/tc-i386-knc.c
+@@ -0,0 +1,795 @@
++/* Knights Corner (IMCI, "MVEX") vector instructions for x86-64 gas.
++   Included by tc-i386.c.  AT&T syntax only.
++
++   IMCI shares register names and many mnemonics with AVX-512 but encodes them
++   differently, so for *-gnuknc targets this is tried before the normal
++   assembler.  Anything not in the table goes there unchanged.
++
++   This file is part of GAS, GPLv3+.  */
++
++#include "opcodes/i386-knc.h"
++
++static char *lex_got (enum bfd_reloc_code_real *, int *, i386_operand_type *);
++
++struct knc_opnd
++{
++  unsigned int kind;
++  int reg;			/* register number, imm or rc value */
++  int seg, base, index, scale;	/* index: zmm number if vsib */
++  bool vsib, addr32;
++  expressionS disp;		/* memory displacement, branch target, imm */
++  enum bfd_reloc_code_real rel;
++  int mask;
++  bool eh;
++  const struct knc_swiz *swiz;
++};
++
++#define KNC_RIP 64	/* no real register has this number */
++
++static const char *knc_error;
++
++static bool
++knc_fail (const char *msg)
++{
++  if (!knc_error)
++    knc_error = msg;
++  return false;
++}
++
++/* Parse a register at *P into its number and kind.  -1 if there is none.  */
++
++static int
++knc_register (const char **p, unsigned int *kind)
++{
++  static const char *const lo[] = { "ax", "cx", "dx", "bx", "sp", "bp", "si", "di" };
++  const char *s = *p, *e;
++  int len, n = -1, k;
++
++  if (*s != '%')
++    return -1;
++  e = ++s;
++  while (ISALNUM (*e))
++    e++;
++  len = e - s;
++  *kind = 0;
++
++  if (len == 3 && (*s == 'r' || *s == 'e'))
++    for (k = 0; k < 8; k++)
++      if (memcmp (s + 1, lo[k], 2) == 0)
++	{
++	  n = k;
++	  *kind = *s == 'r' ? K_R64 : K_R32;
++	}
++  if (n < 0 && len == 3 && memcmp (s, "rip", 3) == 0)
++    {
++      n = KNC_RIP;
++      *kind = K_R64;
++    }
++  if (n < 0)
++    {
++      const char *d = s + strcspn (s, "0123456789");
++      char *end;
++      int max = 0;
++
++      if (d < e && (*d != '0' || d + 1 == e || !ISDIGIT (d[1])))
++	{
++	  n = strtol (d, &end, 10);
++	  if (d - s == 3 && memcmp (s, "zmm", 3) == 0)
++	    *kind = K_ZMM, max = 31;
++	  else if (d - s == 3 && memcmp (s, "ymm", 3) == 0)
++	    *kind = K_YMM, max = 31;
++	  else if (d - s == 1 && *s == 'k')
++	    *kind = K_MASK, max = 7;
++	  else if (d - s == 1 && *s == 'r' && n >= 8)
++	    {
++	      max = 15;
++	      *kind = K_R64;
++	      if (*end == 'd' && end + 1 == e)
++		{
++		  *kind = K_R32;
++		  end++;
++		}
++	    }
++	  if (end != e || n > max || !*kind)
++	    n = -1;
++	}
++    }
++  if (n >= 0)
++    *p = e;
++  return n;
++}
++
++/* Evaluate the expression in S, honouring @tpoff and friends.  */
++
++static bool
++knc_expression (char *s, expressionS *exp, enum bfd_reloc_code_real *rel)
++{
++  char *save = input_line_pointer, *gotfree;
++  bool ok;
++
++  *rel = NO_RELOC;
++  input_line_pointer = s;
++  gotfree = lex_got (rel, NULL, NULL);
++  if (gotfree)
++    input_line_pointer = gotfree;
++  expr_mode = expr_operator_none;
++  expression (exp);
++  SKIP_WHITESPACE ();
++  ok = (*input_line_pointer == '\0'
++	&& exp->X_op != O_absent && exp->X_op != O_illegal
++	&& exp->X_op != O_register && exp->X_op != O_big);
++  input_line_pointer = save;
++  free (gotfree);
++  if (*rel == BFD_RELOC_X86_64_GOTPCREL || *rel == BFD_RELOC_32_GOTOFF
++      || *rel == BFD_RELOC_64_GOTOFF)
++    ok = false;
++  return ok;
++}
++
++/* Parse the {...} suffixes at S (which may be modified).  */
++
++static bool
++knc_modifiers (char *s, struct knc_opnd *o)
++{
++  while (*s)
++    {
++      char *e;
++      const char *r;
++      unsigned int kind, k;
++
++      if (is_whitespace (*s))
++	{
++	  s++;
++	  continue;
++	}
++      if (*s != '{' || !(e = strchr (s, '}')))
++	return knc_fail (_("junk after operand"));
++      *e = '\0';
++      r = ++s;
++      if (*s == '%')
++	{
++	  int n = knc_register (&r, &kind);
++
++	  if (n < 0 || kind != K_MASK || *r || o->mask >= 0)
++	    return knc_fail (_("invalid write mask"));
++	  o->mask = n;
++	}
++      else if (strcasecmp (s, "eh") == 0)
++	{
++	  if (o->eh)
++	    return knc_fail (_("duplicated {eh}"));
++	  o->eh = true;
++	}
++      else
++	{
++	  for (k = 0; k < ARRAY_SIZE (knc_swizzles); k++)
++	    if (strcasecmp (s, knc_swizzles[k].name) == 0)
++	      break;
++	  if (k == ARRAY_SIZE (knc_swizzles))
++	    return knc_fail (_("unknown swizzle or conversion"));
++	  if (o->swiz)
++	    return knc_fail (_("more than one swizzle or conversion"));
++	  o->swiz = &knc_swizzles[k];
++	}
++      s = e + 1;
++    }
++  return true;
++}
++
++/* Parse disp(base,index,scale); S is NUL terminated and has no modifiers.  */
++
++static bool
++knc_memory (char *s, struct knc_opnd *o)
++{
++  static const struct { const char *name; int prefix; } segs[] =
++    { { "%fs:", 0x64 }, { "%gs:", 0x65 }, { "%cs:", 0x2e },
++      { "%ds:", 0x3e }, { "%es:", 0x26 }, { "%ss:", 0x36 } };
++  unsigned int k, kind, sizes = 0;
++  size_t len;
++  char *paren = NULL, *p;
++  const char *r;
++
++  for (k = 0; k < ARRAY_SIZE (segs); k++)
++    if (strncmp (s, segs[k].name, 4) == 0)
++      {
++	o->seg = segs[k].prefix;
++	s += 4;
++	break;
++      }
++
++  len = strlen (s);
++  while (len && is_whitespace (s[len - 1]))
++    s[--len] = '\0';
++  if (len && s[len - 1] == ')')
++    {
++      paren = strrchr (s, '(');
++      if (paren)
++	{
++	  p = paren + 1;
++	  while (is_whitespace (*p))
++	    p++;
++	  if (*p != '%' && *p != ',')
++	    paren = NULL;	/* part of the displacement */
++	}
++    }
++
++  o->kind = K_MEM;
++  o->base = o->index = -1;
++  o->scale = 0;
++  if (paren)
++    {
++      *paren = '\0';
++      r = paren + 1;
++#define SKIP_WS while (is_whitespace (*r)) r++
++      SKIP_WS;
++      if (*r == '%')
++	{
++	  o->base = knc_register (&r, &kind);
++	  if (o->base < 0 || !(kind & (K_R32 | K_R64)))
++	    return knc_fail (_("invalid base register"));
++	  sizes |= kind;
++	  SKIP_WS;
++	}
++      if (*r == ',')
++	{
++	  r++;
++	  SKIP_WS;
++	  if (*r == '%')
++	    {
++	      o->index = knc_register (&r, &kind);
++	      if (o->index < 0 || !(kind & (K_R32 | K_R64 | K_ZMM))
++		  || (kind != K_ZMM && (o->index == 4 || o->index == KNC_RIP)))
++		return knc_fail (_("invalid index register"));
++	      if (kind == K_ZMM)
++		o->vsib = true;
++	      else
++		sizes |= kind;
++	      SKIP_WS;
++	    }
++	  if (*r == ',')
++	    {
++	      r++;
++	      SKIP_WS;
++	      switch (*r)
++		{
++		case '1': o->scale = 0; break;
++		case '2': o->scale = 1; break;
++		case '4': o->scale = 2; break;
++		case '8': o->scale = 3; break;
++		default: return knc_fail (_("invalid scale factor"));
++		}
++	      r++;
++	      SKIP_WS;
++	    }
++	}
++      if (*r != ')')
++	return knc_fail (_("invalid memory operand"));
++#undef SKIP_WS
++      if (sizes == (K_R32 | K_R64) || (o->base == KNC_RIP && o->index >= 0))
++	return knc_fail (_("invalid base/index combination"));
++      o->addr32 = sizes == K_R32;
++    }
++
++  while (is_whitespace (*s))
++    s++;
++  o->rel = NO_RELOC;
++  if (!*s)
++    {
++      if (!paren)
++	return knc_fail (_("missing operand"));
++      memset (&o->disp, 0, sizeof (o->disp));
++      o->disp.X_op = O_constant;
++    }
++  else if (!knc_expression (s, &o->disp, &o->rel))
++    return knc_fail (_("invalid displacement"));
++  if (o->disp.X_op == O_constant && !fits_in_signed_long (o->disp.X_add_number))
++    return knc_fail (_("displacement out of range"));
++  return true;
++}
++
++/* Parse one operand in S.  */
++
++static bool
++knc_operand (char *s, struct knc_opnd *o, bool branch)
++{
++  memset (o, 0, sizeof (*o));
++  o->mask = -1;
++  while (is_whitespace (*s))
++    s++;
++
++  if (*s == '$')
++    {
++      if (!knc_expression (s + 1, &o->disp, &o->rel)
++	  || o->disp.X_op != O_constant || o->rel != NO_RELOC
++	  || o->disp.X_add_number < -128 || o->disp.X_add_number > 255)
++	return knc_fail (_("immediate must be an 8-bit constant"));
++      o->kind = K_IMM8;
++      o->reg = o->disp.X_add_number & 0xff;
++      return true;
++    }
++
++  if (*s == '{')
++    {
++      char *e = strchr (s, '}');
++      unsigned int k;
++
++      if (!e || e[1 + strspn (e + 1, " \t")])
++	return knc_fail (_("invalid rounding mode"));
++      *e = '\0';
++      o->kind = K_RC;
++      if (strcasecmp (s + 1, "sae") == 0)
++	{
++	  o->reg = 8;
++	  return true;
++	}
++      for (k = 0; k < ARRAY_SIZE (knc_rc_names); k++)
++	if (strcasecmp (s + 1, knc_rc_names[k]) == 0)
++	  {
++	    o->reg = k;
++	    return true;
++	  }
++      return knc_fail (_("unknown rounding mode"));
++    }
++
++  if (*s == '%' && s[1] && !(s[2] == 's' && s[3] == ':'))
++    {
++      const char *r = s;
++
++      o->reg = knc_register (&r, &o->kind);
++      if (o->reg < 0 || o->reg == KNC_RIP)
++	return knc_fail (_("bad register name"));
++      return knc_modifiers ((char *) r, o);
++    }
++
++  if (branch)
++    {
++      o->kind = K_REL;
++      return (knc_expression (s, &o->disp, &o->rel)
++	      || knc_fail (_("invalid branch target")));
++    }
++
++  {
++    char *mods = strchr (s, '{');
++
++    if (mods)
++      {
++	char *copy = xstrdup (mods);
++	bool ok = knc_modifiers (copy, o);
++
++	free (copy);
++	if (!ok)
++	  return false;
++	*mods = '\0';
++      }
++    return knc_memory (s, o);
++  }
++}
++
++/* Emit T with operands O.  Returns false, with knc_error set and nothing
++   emitted, if the operands do not fit.  */
++
++static bool
++knc_emit (const struct knc_insn *t, const struct knc_opnd *ops, int n)
++{
++  const struct knc_opnd *o[5], *rm = NULL, *greg = NULL, *vvvv = NULL;
++  const struct knc_opnd *rc = NULL, *target = NULL, *src;
++  const struct knc_swiz *sw = NULL;
++  int k, m = 0, mask = -1, imm8 = -1, swiz = 0, shift = -1;
++  int regno, w, disp_size = 0, sib = -1, modrm;
++  bool eh = false, R, X, B, R2, V2, mvex = t->enc == KNC_MVEX;
++  unsigned int v = 0;
++  char buf[20], *p = buf, *f;
++  offsetT offset = 0;
++
++  for (k = 0; k < n; k++)
++    {
++      const struct knc_opnd *q = &ops[k];
++
++      if (q->mask >= 0)
++	{
++	  if (mask >= 0)
++	    return knc_fail (_("more than one write mask"));
++	  mask = q->mask;
++	}
++      switch (q->kind)
++	{
++	case K_IMM8: imm8 = q->reg; break;
++	case K_RC: rc = q; break;
++	case K_REL: target = q; break;
++	default: o[m++] = q; break;
++	}
++    }
++
++  /* Assign the operands, AT&T order: sources first.  */
++  src = o[0];
++  k = 0;
++  if (t->mem == 2 && m == 2)
++    greg = o[k++];
++  if (t->enc == KNC_JK)
++    vvvv = o[k++];
++  else
++    rm = o[k++];
++  if (t->vvvv)
++    vvvv = o[k++];
++  if (k < m)
++    greg = o[k++];
++  gas_assert (k == m);
++
++  for (k = 0; k < m; k++)
++    if ((o[k]->swiz || o[k]->eh)
++	&& !(o[k] == src || (t->mem == 2 && o[k]->kind == K_MEM && !o[k]->swiz)))
++      return knc_fail (_("swizzle, conversion or {eh} is not on the source operand"));
++  for (k = 0; k < m; k++)
++    if (o[k]->eh)
++      {
++	if (t->mem == 2 && o[k]->kind != K_MEM)
++	  return knc_fail (_("{eh} belongs on the memory operand"));
++	eh = true;
++      }
++  sw = src->swiz;
++
++  if (rm && rm->vsib != ((t->flags & F_VSIB) != 0))
++    return knc_fail (_("wrong kind of index register"));
++
++  if (mvex)
++    {
++      int size = (t->flags & F_64) || t->bcast == 3 ? 64 : 32;
++
++      if ((t->flags & F_NODEFMASK) && mask <= 0)
++	return knc_fail (_("this instruction needs a write mask other than %k0"));
++
++      shift = t->mem ? t->memshift + (t->flags & F_64 ? 3 : 2)
++		     : t->bcast == 3 ? 5 : 6;
++      if (sw)
++	{
++	  int value;
++
++	  if ((t->flags & F_NOSWIZ) || (sw->bcst && (t->flags & (F_NOBCST | F_VSIB)))
++	      || (sw->fponly && !(t->flags & F_FP))
++	      || (sw->size && sw->size != size))
++	    return knc_fail (_("swizzle or conversion is not available here"));
++	  if (t->mem == 1)
++	    value = sw->load;
++	  else if (t->mem == 2)
++	    value = sw->store;
++	  else if (src->kind == K_MEM)
++	    value = sw->src;
++	  else
++	    value = sw->reg;
++	  if (value < 0
++	      || (t->bcast == 2 && (src->kind == K_MEM ? value == 1 : value != 0))
++	      || (t->bcast && src->kind == K_MEM && !sw->bcst))
++	    return knc_fail (_("swizzle or conversion is not available here"));
++	  swiz = value;
++	  if (t->mem)
++	    shift = t->memshift + sw->load_shift;
++	  else if (src->kind == K_MEM)
++	    shift = sw->src_shift - (t->bcast == 3);
++	}
++
++      if (eh && (t->mem ? (t->flags & (F_NOEH | F_EH1)) != 0
++		 : src->kind != K_MEM && ((t->flags & F_NOEH) || swiz
++					  || !(t->flags & F_NOROUND))))
++	return knc_fail (_("{eh} is not available here"));
++
++      if (rc)
++	{
++	  if (rm->kind == K_MEM || sw || eh)
++	    return knc_fail (_("rounding mode needs a plain register source"));
++	  if ((t->flags & F_SAEONLY) && rc->reg != 8)
++	    return knc_fail (_("only {sae} is available here"));
++	  swiz = rc->reg == 8 ? 4 : rc->reg;
++	  eh = true;
++	}
++      if (t->flags & F_EH1)
++	eh = true;
++    }
++  else
++    {
++      if (mask >= 0 || sw || eh)
++	return knc_fail (_("no mask, swizzle or {eh} on this instruction"));
++      if (vvvv && t->enc != KNC_JK && vvvv->kind != K_MASK)
++	abort ();
++    }
++
++  if (vvvv)
++    v = vvvv->reg;
++  w = (t->flags & F_W1) != 0;
++  regno = greg ? greg->reg : t->ext >= 0 && !(t->flags & F_IMMEXT) ? t->ext : 0;
++  if (t->flags & F_IMMEXT)
++    imm8 = t->ext;
++  if ((t->flags & F_SCALAR) && rm->kind == K_R64)
++    w = 1;
++
++  R = (regno & 8) != 0;
++  R2 = (regno & 16) != 0;
++  X = B = false;
++  V2 = (v & 16) != 0;
++
++  if (rm && rm->kind != K_MEM)
++    {
++      B = (rm->reg & 8) != 0;
++      X = (rm->reg & 16) != 0;
++      modrm = 0xc0 | (regno & 7) << 3 | (rm->reg & 7);
++    }
++  else if (rm)
++    {
++      int mod = 0, base = rm->base;
++      bool constant = rm->disp.X_op == O_constant && rm->rel == NO_RELOC;
++
++      offset = rm->disp.X_add_number;
++      B = base >= 8 && base != KNC_RIP;
++      if (rm->index >= 0)
++	{
++	  X = (rm->index & 8) != 0;
++	  if (rm->vsib)
++	    V2 = (rm->index & 16) != 0;
++	}
++
++      if (base < 0 || base == KNC_RIP)
++	disp_size = 4;
++      else if (!constant)
++	mod = 2, disp_size = 4;
++      else if (offset == 0 && (base & 7) != 5)
++	mod = 0;
++      else
++	{
++	  if (t->enc == KNC_PREFETCH && !fits_in_signed_byte (offset)
++	      && (offset & 63) == 0 && fits_in_signed_byte (offset / 64))
++	    {
++	      mvex = true;
++	      shift = 6;
++	    }
++	  if (mvex ? ((offset & ((1 << shift) - 1)) == 0
++		      && fits_in_signed_byte (offset / (1 << shift)))
++		   : fits_in_signed_byte (offset))
++	    {
++	      mod = 1, disp_size = 1;
++	      if (mvex)
++		offset /= 1 << shift;
++	    }
++	  else
++	    mod = 2, disp_size = 4;
++	}
++
++      if (base == KNC_RIP)
++	modrm = 5;
++      else if (base < 0 || rm->index >= 0 || (base & 7) == 4)
++	{
++	  modrm = mod << 6 | 4;
++	  sib = (rm->scale << 6 | (rm->index >= 0 ? rm->index & 7 : 4) << 3
++		 | (base >= 0 ? base & 7 : 5));
++	}
++      else
++	modrm = mod << 6 | (base & 7);
++      modrm |= (regno & 7) << 3;
++
++      if (rm->seg)
++	*p++ = rm->seg;
++      if (rm->addr32)
++	*p++ = 0x67;
++    }
++  else
++    modrm = -1;
++
++  if (mvex)
++    {
++      *p++ = 0x62;
++      *p++ = (!R << 7 | !X << 6 | !B << 5 | !R2 << 4 | t->map);
++      *p++ = w << 7 | (~v & 15) << 3 | t->pp;
++      *p++ = eh << 7 | swiz << 4 | !V2 << 3 | (mask > 0 ? mask : 0);
++    }
++  else if (!X && !B && !w && t->map == 1)
++    {
++      *p++ = 0xc5;
++      *p++ = !R << 7 | (~v & 15) << 3 | t->pp;
++    }
++  else
++    {
++      *p++ = 0xc4;
++      *p++ = !R << 7 | !X << 6 | !B << 5 | t->map;
++      *p++ = w << 7 | (~v & 15) << 3 | t->pp;
++    }
++  /* Mask jumps: always the rel32 form.  */
++  *p++ = t->enc == KNC_JK ? t->opcode + 0x10 : t->opcode;
++  if (modrm >= 0)
++    *p++ = modrm;
++  if (sib >= 0)
++    *p++ = sib;
++
++  dwarf2_emit_insn (0);
++  frag_grow (32);
++  f = frag_more (p - buf);
++  memcpy (f, buf, p - buf);
++
++  if (target || disp_size == 4)
++    {
++      const struct knc_opnd *q = target ? target : rm;
++      bool pcrel = target || rm->base == KNC_RIP;
++
++      f = frag_more (4);
++      if (!target && q->disp.X_op == O_constant && q->rel == NO_RELOC)
++	md_number_to_chars (f, offset, 4);
++      else
++	{
++	  expressionS e = q->disp;
++
++	  if (pcrel && imm8 >= 0)
++	    e.X_add_number--;
++	  fix_new_exp (frag_now, f - frag_now->fr_literal, 4, &e, pcrel,
++		       reloc (4, pcrel, !(rm && rm->addr32), q->rel));
++	}
++    }
++  else if (disp_size == 1)
++    *frag_more (1) = offset;
++  if (imm8 >= 0)
++    *frag_more (1) = imm8;
++  return true;
++}
++
++/* Copy LINE, with the names of symbols that stand for a register (INP = %rsi)
++   replaced by that register.  */
++
++static char *
++knc_expand (const char *line)
++{
++  const char *s;
++  char *copy, *d;
++  size_t longest = 0, n = 0;
++  unsigned int k;
++
++  for (k = 0; k < i386_regtab_size; k++)
++    if (strlen (i386_regtab[k].reg_name) > longest)
++      longest = strlen (i386_regtab[k].reg_name);
++  for (s = line; *s; s++)
++    n += is_name_beginner (*s);
++  copy = d = XNEWVEC (char, strlen (line) + n * (longest + 1) + 1);
++
++  s = line;
++  while (*s)
++    {
++      const char *e = s;
++      symbolS *sym = NULL;
++      offsetT off = 0;
++
++      if (*s == '%' || *s == '$' || ISDIGIT (*s))
++	/* A register, an immediate or a number, up to its end.  */
++	for (e++; is_part_of_name (*e); e++)
++	  ;
++      else if (is_name_beginner (*s))
++	{
++	  char *name;
++
++	  while (is_part_of_name (*e))
++	    e++;
++	  name = xmemdup0 (s, e - s);
++	  sym = symbol_equated_to (symbol_find (name), &off);
++	  free (name);
++	}
++      else
++	e++;
++
++      if (sym && off == 0 && S_GET_SEGMENT (sym) == reg_section
++	  && symbol_get_value_expression (sym)->X_op == O_register
++	  && (valueT) symbol_get_value_expression (sym)->X_add_number
++	     < i386_regtab_size)
++	d += sprintf (d, "%%%s",
++		      i386_regtab[symbol_get_value_expression (sym)
++				  ->X_add_number].reg_name);
++      else
++	{
++	  memcpy (d, s, e - s);
++	  d += e - s;
++	}
++      s = e;
++    }
++  *d = '\0';
++  return copy;
++}
++
++/* Try LINE as an IMCI instruction.  True if it was assembled.  */
++
++static bool
++knc_assemble (const char *line)
++{
++  char name[32], *copy, *s;
++  struct knc_opnd ops[5];
++  size_t len = 0;
++  unsigned int k, first, last;
++  int n = 0;
++  bool ok = false, vector;
++
++  if (flag_code != CODE_64BIT || intel_syntax)
++    return false;
++  while (is_whitespace (*line))
++    line++;
++  while (ISALNUM (line[len]) && len < sizeof (name) - 1)
++    {
++      name[len] = TOLOWER (line[len]);
++      len++;
++    }
++  name[len] = '\0';
++  if (len < 3 || (line[len] && !is_whitespace (line[len])))
++    return false;
++
++  for (;;)
++    {
++      for (first = 0; first < ARRAY_SIZE (knc_insns); first++)
++	if (strcmp (knc_insns[first].name, name) == 0)
++	  break;
++      if (first < ARRAY_SIZE (knc_insns))
++	break;
++      /* popcntl, tzcntq, ...  */
++      if (len < 4 || (name[len - 1] != 'l' && name[len - 1] != 'q')
++	  || name[0] == 'v' || name[0] == 'k')
++	return false;
++      name[--len] = '\0';
++      for (first = 0; first < ARRAY_SIZE (knc_insns); first++)
++	if (strcmp (knc_insns[first].name, name) == 0
++	    && (knc_insns[first].flags & F_SCALAR))
++	  break;
++      if (first == ARRAY_SIZE (knc_insns))
++	return false;
++      break;
++    }
++  for (last = first; last < ARRAY_SIZE (knc_insns)
++		     && strcmp (knc_insns[last].name, name) == 0; last++)
++    ;
++
++  knc_error = NULL;
++  /* LINE stays valid for the messages: COPY is cut into operands.  */
++  copy = knc_expand (line);
++  vector = strstr (copy, "%zmm") || strstr (copy, "%k");
++  s = copy + strcspn (copy, " \t");
++  while (is_whitespace (*s))
++    s++;
++  while (*s)
++    {
++      int depth = 0;
++      char *e = s, c;
++
++      for (; *e && (depth || *e != ','); e++)
++	if (*e == '(')
++	  depth++;
++	else if (*e == ')')
++	  depth--;
++      c = *e;
++      *e = '\0';
++      if (n == 5 || !knc_operand (s, &ops[n], knc_insns[first].enc == KNC_JK))
++	{
++	  knc_fail (_("too many operands"));
++	  goto done;
++	}
++      n++;
++      if (!c)
++	break;
++      s = e + 1;
++    }
++
++  for (k = first; k < last && !ok; k++)
++    {
++      const struct knc_insn *t = &knc_insns[k];
++      int j;
++
++      for (j = 0; j < n && (t->op[j] & ops[j].kind); j++)
++	;
++      if (j < n || (n < 5 && t->op[n]))
++	continue;
++      if ((t->flags & F_SCALAR) && n == 2 && ops[0].kind != ops[1].kind)
++	continue;
++      knc_error = NULL;
++      ok = knc_emit (t, ops, n);
++    }
++  knc_fail (_("operands do not match"));
++
++ done:
++  free (copy);
++  if (ok)
++    return true;
++
++  /* The rest of gas may still know it (AVX-512 code in portable packages),
++     but this card cannot run that.  */
++  if (vector)
++    as_warn (_("not a Knights Corner instruction (%s): `%s'"), knc_error, line);
++  return false;
++}
+--- a/opcodes/i386-knc.h	1970-01-01 00:00:00.000000000 +0000
++++ b/opcodes/i386-knc.h
+@@ -0,0 +1,390 @@
++/* Knights Corner (IMCI) vector, mask and scalar instructions: MVEX and VEX
++   encodings that differ from AVX-512.  Shared by gas and the disassembler.
++   Generated by gen-imci-table.py from Intel's binutils 2.22 (MPSS 3.8.6),
++   Copyright Free Software Foundation, Inc., GPLv3+.  */
++
++enum knc_enc { KNC_VEX, KNC_MVEX, KNC_PREFETCH, KNC_JK };
++
++/* Operand kinds.  */
++#define K_ZMM	0x001
++#define K_YMM	0x002		/* zmm source named by its low half */
++#define K_MASK	0x004
++#define K_R32	0x008
++#define K_R64	0x010
++#define K_MEM	0x020
++#define K_IMM8	0x040
++#define K_RC	0x080		/* {rn} {rn-sae} {sae} ... */
++#define K_REL	0x100
++
++#define F_W1		0x0001
++#define F_64		0x0002	/* 64-bit elements */
++#define F_NODEFMASK	0x0004	/* needs an explicit mask */
++#define F_VSIB		0x0008
++#define F_NOSWIZ	0x0010
++#define F_NOROUND	0x0020	/* no static rounding */
++#define F_SAEONLY	0x0040	/* ... but {sae} */
++#define F_NOBCST	0x0080
++#define F_IMMEXT	0x0100	/* ext is an immediate byte (vcmpeqps ...) */
++#define F_NOEH		0x0200
++#define F_EH1		0x0400	/* EH bit always set */
++#define F_FP		0x0800
++#define F_INT		0x1000
++#define F_SCALAR	0x2000	/* GPR operands, W from their size */
++
++struct knc_insn
++{
++  const char *name;
++  unsigned char enc, opcode, pp, map;
++  signed char ext;		/* modrm.reg extension or immediate, or -1 */
++  unsigned char vvvv;		/* 1: second source, 2: destination */
++  unsigned short flags;
++  unsigned char mem;		/* 1: load, 2: store, 0: ordinary source */
++  unsigned char memshift;
++  unsigned char bcast;		/* 2: no 1toN, 3: 64-bit broadcast of a half */
++  unsigned short op[5];
++};
++
++static const struct knc_insn knc_insns[] =
++{
++  { "jknzd", KNC_JK, 0x75, 0, 1, -1, 0, 0, 0, 0, 0, { K_REL, K_MASK } },
++  { "jkzd", KNC_JK, 0x74, 0, 1, -1, 0, 0, 0, 0, 0, { K_REL, K_MASK } },
++  { "kand", KNC_VEX, 0x41, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kandn", KNC_VEX, 0x42, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kandnr", KNC_VEX, 0x43, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kconcath", KNC_VEX, 0x95, 0, 1, -1, 1, 0, 0, 0, 0, { K_MASK, K_MASK, K_R64 } },
++  { "kconcatl", KNC_VEX, 0x97, 0, 1, -1, 1, 0, 0, 0, 0, { K_MASK, K_MASK, K_R64 } },
++  { "kextract", KNC_VEX, 0x3e, 1, 3, -1, 0, 0, 0, 0, 0, { K_IMM8, K_R64, K_MASK } },
++  { "kmerge2l1h", KNC_VEX, 0x48, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kmerge2l1l", KNC_VEX, 0x49, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kmov", KNC_VEX, 0x90, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kmov", KNC_VEX, 0x93, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_R32 } },
++  { "kmov", KNC_VEX, 0x92, 0, 1, -1, 0, 0, 0, 0, 0, { K_R32, K_MASK } },
++  { "knot", KNC_VEX, 0x44, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kor", KNC_VEX, 0x45, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kortest", KNC_VEX, 0x98, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kxnor", KNC_VEX, 0x46, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "kxor", KNC_VEX, 0x47, 0, 1, -1, 0, 0, 0, 0, 0, { K_MASK, K_MASK } },
++  { "clevict0", KNC_PREFETCH, 0xae, 3, 1, 7, 0, 0, 0, 0, 0, { K_MEM } },
++  { "clevict1", KNC_PREFETCH, 0xae, 2, 1, 7, 0, 0, 0, 0, 0, { K_MEM } },
++  { "delay", KNC_VEX, 0xae, 2, 1, 6, 0, F_SCALAR, 0, 0, 0, { K_R32|K_R64 } },
++  { "popcnt", KNC_VEX, 0xb8, 2, 1, -1, 0, F_SCALAR, 0, 0, 0, { K_R32|K_R64, K_R32|K_R64 } },
++  { "lzcnt", KNC_VEX, 0xbd, 2, 1, -1, 0, F_SCALAR, 0, 0, 0, { K_R32|K_R64, K_R32|K_R64 } },
++  { "spflt", KNC_VEX, 0xae, 3, 1, 6, 0, F_SCALAR, 0, 0, 0, { K_R32|K_R64 } },
++  { "tzcnt", KNC_VEX, 0xbc, 2, 1, -1, 0, F_SCALAR, 0, 0, 0, { K_R32|K_R64, K_R32|K_R64 } },
++  { "tzcnti", KNC_VEX, 0xbc, 3, 1, -1, 0, F_SCALAR, 0, 0, 0, { K_R32|K_R64, K_R32|K_R64 } },
++  { "vprefetch0", KNC_PREFETCH, 0x18, 0, 1, 1, 0, 0, 0, 0, 0, { K_MEM } },
++  { "vprefetch1", KNC_PREFETCH, 0x18, 0, 1, 2, 0, 0, 0, 0, 0, { K_MEM } },
++  { "vprefetch2", KNC_PREFETCH, 0x18, 0, 1, 3, 0, 0, 0, 0, 0, { K_MEM } },
++  { "vprefetche0", KNC_PREFETCH, 0x18, 0, 1, 5, 0, 0, 0, 0, 0, { K_MEM } },
++  { "vprefetche1", KNC_PREFETCH, 0x18, 0, 1, 6, 0, 0, 0, 0, 0, { K_MEM } },
++  { "vprefetche2", KNC_PREFETCH, 0x18, 0, 1, 7, 0, 0, 0, 0, 0, { K_MEM } },
++  { "vprefetchenta", KNC_PREFETCH, 0x18, 0, 1, 4, 0, 0, 0, 0, 0, { K_MEM } },
++  { "vprefetchnta", KNC_PREFETCH, 0x18, 0, 1, 0, 0, 0, 0, 0, 0, { K_MEM } },
++  { "vaddnpd", KNC_MVEX, 0x50, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddnpd", KNC_MVEX, 0x50, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddnps", KNC_MVEX, 0x50, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddnps", KNC_MVEX, 0x50, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddpd", KNC_MVEX, 0x58, 1, 1, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddpd", KNC_MVEX, 0x58, 1, 1, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddps", KNC_MVEX, 0x58, 0, 1, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddps", KNC_MVEX, 0x58, 0, 1, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddsetsps", KNC_MVEX, 0xcc, 1, 2, -1, 1, F_NODEFMASK|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vaddsetsps", KNC_MVEX, 0xcc, 1, 2, -1, 1, F_NODEFMASK|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "valignd", KNC_MVEX, 0x03, 1, 3, -1, 1, F_NOSWIZ|F_NOROUND, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vblendmpd", KNC_MVEX, 0x65, 1, 2, -1, 1, F_W1|F_64|F_NOROUND|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vblendmps", KNC_MVEX, 0x65, 1, 2, -1, 1, F_NOROUND|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vbroadcastf32x4", KNC_MVEX, 0x1a, 1, 2, -1, 0, F_NOROUND|F_NOBCST|F_FP, 1, 2, 0, { K_MEM, K_ZMM } },
++  { "vbroadcastf64x4", KNC_MVEX, 0x1b, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_NOBCST|F_FP, 1, 2, 0, { K_MEM, K_ZMM } },
++  { "vbroadcasti32x4", KNC_MVEX, 0x5a, 1, 2, -1, 0, F_NOROUND|F_NOBCST|F_INT, 1, 2, 0, { K_MEM, K_ZMM } },
++  { "vbroadcasti64x4", KNC_MVEX, 0x5b, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_NOBCST|F_INT, 1, 2, 0, { K_MEM, K_ZMM } },
++  { "vbroadcastsd", KNC_MVEX, 0x19, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_NOBCST|F_FP, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vbroadcastss", KNC_MVEX, 0x18, 1, 2, -1, 0, F_NOROUND|F_NOBCST|F_FP, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vcmpeqpd", KNC_MVEX, 0xc2, 1, 1, 0, 1, F_W1|F_64|F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpeqpd", KNC_MVEX, 0xc2, 1, 1, 0, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpeqps", KNC_MVEX, 0xc2, 0, 1, 0, 1, F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpeqps", KNC_MVEX, 0xc2, 0, 1, 0, 1, F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmplepd", KNC_MVEX, 0xc2, 1, 1, 2, 1, F_W1|F_64|F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmplepd", KNC_MVEX, 0xc2, 1, 1, 2, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpleps", KNC_MVEX, 0xc2, 0, 1, 2, 1, F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpleps", KNC_MVEX, 0xc2, 0, 1, 2, 1, F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpltpd", KNC_MVEX, 0xc2, 1, 1, 1, 1, F_W1|F_64|F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpltpd", KNC_MVEX, 0xc2, 1, 1, 1, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpltps", KNC_MVEX, 0xc2, 0, 1, 1, 1, F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpltps", KNC_MVEX, 0xc2, 0, 1, 1, 1, F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpneqpd", KNC_MVEX, 0xc2, 1, 1, 4, 1, F_W1|F_64|F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpneqpd", KNC_MVEX, 0xc2, 1, 1, 4, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpneqps", KNC_MVEX, 0xc2, 0, 1, 4, 1, F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpneqps", KNC_MVEX, 0xc2, 0, 1, 4, 1, F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpnlepd", KNC_MVEX, 0xc2, 1, 1, 6, 1, F_W1|F_64|F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpnlepd", KNC_MVEX, 0xc2, 1, 1, 6, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpnleps", KNC_MVEX, 0xc2, 0, 1, 6, 1, F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpnleps", KNC_MVEX, 0xc2, 0, 1, 6, 1, F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpnltpd", KNC_MVEX, 0xc2, 1, 1, 5, 1, F_W1|F_64|F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpnltpd", KNC_MVEX, 0xc2, 1, 1, 5, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpnltps", KNC_MVEX, 0xc2, 0, 1, 5, 1, F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpnltps", KNC_MVEX, 0xc2, 0, 1, 5, 1, F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpordpd", KNC_MVEX, 0xc2, 1, 1, 7, 1, F_W1|F_64|F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpordpd", KNC_MVEX, 0xc2, 1, 1, 7, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpordps", KNC_MVEX, 0xc2, 0, 1, 7, 1, F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpordps", KNC_MVEX, 0xc2, 0, 1, 7, 1, F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpunordpd", KNC_MVEX, 0xc2, 1, 1, 3, 1, F_W1|F_64|F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpunordpd", KNC_MVEX, 0xc2, 1, 1, 3, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpunordps", KNC_MVEX, 0xc2, 0, 1, 3, 1, F_NOROUND|F_IMMEXT|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpunordps", KNC_MVEX, 0xc2, 0, 1, 3, 1, F_NOROUND|F_SAEONLY|F_IMMEXT|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmppd", KNC_MVEX, 0xc2, 1, 1, -1, 1, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmppd", KNC_MVEX, 0xc2, 1, 1, -1, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpps", KNC_MVEX, 0xc2, 0, 1, -1, 1, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcmpps", KNC_MVEX, 0xc2, 0, 1, -1, 1, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vcvtdq2pd", KNC_MVEX, 0xe6, 2, 1, -1, 0, F_NOROUND|F_INT, 0, 0, 3, { K_MEM|K_ZMM|K_YMM, K_ZMM } },
++  { "vcvtfxpntdq2ps", KNC_MVEX, 0xcb, 0, 3, -1, 0, F_INT, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntdq2ps", KNC_MVEX, 0xcb, 0, 3, -1, 0, F_NOSWIZ|F_INT, 0, 0, 0, { K_IMM8, K_RC, K_ZMM, K_ZMM } },
++  { "vcvtfxpntpd2dq", KNC_MVEX, 0xe6, 3, 3, -1, 0, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntpd2dq", KNC_MVEX, 0xe6, 3, 3, -1, 0, F_W1|F_64|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntpd2udq", KNC_MVEX, 0xca, 3, 3, -1, 0, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntpd2udq", KNC_MVEX, 0xca, 3, 3, -1, 0, F_W1|F_64|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntps2dq", KNC_MVEX, 0xcb, 1, 3, -1, 0, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntps2dq", KNC_MVEX, 0xcb, 1, 3, -1, 0, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntps2udq", KNC_MVEX, 0xca, 1, 3, -1, 0, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntps2udq", KNC_MVEX, 0xca, 1, 3, -1, 0, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntudq2ps", KNC_MVEX, 0xca, 0, 3, -1, 0, F_INT, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtfxpntudq2ps", KNC_MVEX, 0xca, 0, 3, -1, 0, F_INT, 0, 0, 0, { K_IMM8, K_RC, K_ZMM, K_ZMM } },
++  { "vcvtpd2ps", KNC_MVEX, 0x5a, 1, 1, -1, 0, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM } },
++  { "vcvtpd2ps", KNC_MVEX, 0x5a, 1, 1, -1, 0, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM } },
++  { "vcvtps2pd", KNC_MVEX, 0x5a, 0, 1, -1, 0, F_NOROUND|F_FP, 0, 0, 3, { K_MEM|K_ZMM|K_YMM, K_ZMM } },
++  { "vcvtudq2pd", KNC_MVEX, 0x7a, 2, 1, -1, 0, F_NOROUND|F_INT, 0, 0, 3, { K_MEM|K_ZMM|K_YMM, K_ZMM } },
++  { "vexp223ps", KNC_MVEX, 0xc8, 1, 2, -1, 0, F_NOSWIZ|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM } },
++  { "vexp223ps", KNC_MVEX, 0xc8, 1, 2, -1, 0, F_NOSWIZ|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM } },
++  { "vfixupnanpd", KNC_MVEX, 0x55, 1, 2, -1, 1, F_W1|F_64|F_NOROUND|F_NOEH|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfixupnanpd", KNC_MVEX, 0x55, 1, 2, -1, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_INT, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfixupnanps", KNC_MVEX, 0x55, 1, 2, -1, 1, F_NOROUND|F_NOEH|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfixupnanps", KNC_MVEX, 0x55, 1, 2, -1, 1, F_NOROUND|F_SAEONLY|F_INT, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd132pd", KNC_MVEX, 0x98, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd132pd", KNC_MVEX, 0x98, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd132ps", KNC_MVEX, 0x98, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd132ps", KNC_MVEX, 0x98, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd213pd", KNC_MVEX, 0xa8, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd213pd", KNC_MVEX, 0xa8, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd213ps", KNC_MVEX, 0xa8, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd213ps", KNC_MVEX, 0xa8, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd231pd", KNC_MVEX, 0xb8, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd231pd", KNC_MVEX, 0xb8, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd231ps", KNC_MVEX, 0xb8, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd231ps", KNC_MVEX, 0xb8, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd233ps", KNC_MVEX, 0xa4, 1, 2, -1, 1, F_FP, 0, 0, 2, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmadd233ps", KNC_MVEX, 0xa4, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 2, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub132pd", KNC_MVEX, 0x9a, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub132pd", KNC_MVEX, 0x9a, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub132ps", KNC_MVEX, 0x9a, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub132ps", KNC_MVEX, 0x9a, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub213pd", KNC_MVEX, 0xaa, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub213pd", KNC_MVEX, 0xaa, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub213ps", KNC_MVEX, 0xaa, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub213ps", KNC_MVEX, 0xaa, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub231pd", KNC_MVEX, 0xba, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub231pd", KNC_MVEX, 0xba, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub231ps", KNC_MVEX, 0xba, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfmsub231ps", KNC_MVEX, 0xba, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd132pd", KNC_MVEX, 0x9c, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd132pd", KNC_MVEX, 0x9c, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd132ps", KNC_MVEX, 0x9c, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd132ps", KNC_MVEX, 0x9c, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd213pd", KNC_MVEX, 0xac, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd213pd", KNC_MVEX, 0xac, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd213ps", KNC_MVEX, 0xac, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd213ps", KNC_MVEX, 0xac, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd231pd", KNC_MVEX, 0xbc, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd231pd", KNC_MVEX, 0xbc, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd231ps", KNC_MVEX, 0xbc, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmadd231ps", KNC_MVEX, 0xbc, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub132pd", KNC_MVEX, 0x9e, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub132pd", KNC_MVEX, 0x9e, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub132ps", KNC_MVEX, 0x9e, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub132ps", KNC_MVEX, 0x9e, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub213pd", KNC_MVEX, 0xae, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub213pd", KNC_MVEX, 0xae, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub213ps", KNC_MVEX, 0xae, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub213ps", KNC_MVEX, 0xae, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub231pd", KNC_MVEX, 0xbe, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub231pd", KNC_MVEX, 0xbe, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub231ps", KNC_MVEX, 0xbe, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vfnmsub231ps", KNC_MVEX, 0xbe, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vgatherdpd", KNC_MVEX, 0x92, 1, 2, -1, 0, F_W1|F_64|F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vgatherdps", KNC_MVEX, 0x92, 1, 2, -1, 0, F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vgatherpf0dps", KNC_MVEX, 0xc6, 1, 2, 1, 0, F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM } },
++  { "vgatherpf0hintdpd", KNC_MVEX, 0xc6, 1, 2, 0, 0, F_W1|F_64|F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM } },
++  { "vgatherpf0hintdps", KNC_MVEX, 0xc6, 1, 2, 0, 0, F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM } },
++  { "vgatherpf1dps", KNC_MVEX, 0xc6, 1, 2, 2, 0, F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM } },
++  { "vgetexppd", KNC_MVEX, 0x42, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM } },
++  { "vgetexppd", KNC_MVEX, 0x42, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM } },
++  { "vgetexpps", KNC_MVEX, 0x42, 1, 2, -1, 0, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM } },
++  { "vgetexpps", KNC_MVEX, 0x42, 1, 2, -1, 0, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM } },
++  { "vgetmantpd", KNC_MVEX, 0x26, 1, 3, -1, 0, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vgetmantpd", KNC_MVEX, 0x26, 1, 3, -1, 0, F_W1|F_64|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vgetmantps", KNC_MVEX, 0x26, 1, 3, -1, 0, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vgetmantps", KNC_MVEX, 0x26, 1, 3, -1, 0, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vgmaxabsps", KNC_MVEX, 0x51, 1, 2, -1, 1, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgmaxabsps", KNC_MVEX, 0x51, 1, 2, -1, 1, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgmaxpd", KNC_MVEX, 0x53, 1, 2, -1, 1, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgmaxpd", KNC_MVEX, 0x53, 1, 2, -1, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgmaxps", KNC_MVEX, 0x53, 1, 2, -1, 1, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgmaxps", KNC_MVEX, 0x53, 1, 2, -1, 1, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgminpd", KNC_MVEX, 0x52, 1, 2, -1, 1, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgminpd", KNC_MVEX, 0x52, 1, 2, -1, 1, F_W1|F_64|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgminps", KNC_MVEX, 0x52, 1, 2, -1, 1, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vgminps", KNC_MVEX, 0x52, 1, 2, -1, 1, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vloadunpackhd", KNC_MVEX, 0xd4, 0, 2, -1, 0, F_NOROUND|F_INT, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vloadunpackhpd", KNC_MVEX, 0xd5, 0, 2, -1, 0, F_W1|F_64|F_NOROUND|F_FP, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vloadunpackhps", KNC_MVEX, 0xd5, 0, 2, -1, 0, F_NOROUND|F_FP, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vloadunpackhq", KNC_MVEX, 0xd4, 0, 2, -1, 0, F_W1|F_64|F_NOROUND|F_INT, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vloadunpackld", KNC_MVEX, 0xd0, 0, 2, -1, 0, F_NOROUND|F_INT, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vloadunpacklpd", KNC_MVEX, 0xd1, 0, 2, -1, 0, F_W1|F_64|F_NOROUND|F_FP, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vloadunpacklps", KNC_MVEX, 0xd1, 0, 2, -1, 0, F_NOROUND|F_FP, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vloadunpacklq", KNC_MVEX, 0xd0, 0, 2, -1, 0, F_W1|F_64|F_NOROUND|F_INT, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vlog2ps", KNC_MVEX, 0xc9, 1, 2, -1, 0, F_NOSWIZ|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM } },
++  { "vlog2ps", KNC_MVEX, 0xc9, 1, 2, -1, 0, F_NOSWIZ|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM } },
++  { "vmovapd", KNC_MVEX, 0x28, 1, 1, -1, 0, F_W1|F_64|F_NOROUND|F_FP, 0, 0, 0, { K_ZMM, K_ZMM } },
++  { "vmovapd", KNC_MVEX, 0x28, 1, 1, -1, 0, F_W1|F_64|F_NOROUND|F_FP, 1, 3, 0, { K_MEM, K_ZMM } },
++  { "vmovapd", KNC_MVEX, 0x29, 1, 1, -1, 0, F_W1|F_64|F_NOROUND|F_FP, 2, 3, 0, { K_ZMM, K_MEM } },
++  { "vmovaps", KNC_MVEX, 0x28, 0, 1, -1, 0, F_NOROUND|F_FP, 0, 0, 0, { K_ZMM, K_ZMM } },
++  { "vmovaps", KNC_MVEX, 0x28, 0, 1, -1, 0, F_NOROUND|F_FP, 1, 4, 0, { K_MEM, K_ZMM } },
++  { "vmovaps", KNC_MVEX, 0x29, 0, 1, -1, 0, F_NOROUND|F_FP, 2, 4, 0, { K_ZMM, K_MEM } },
++  { "vmovdqa32", KNC_MVEX, 0x6f, 1, 1, -1, 0, F_NOROUND|F_INT, 0, 0, 0, { K_ZMM, K_ZMM } },
++  { "vmovdqa32", KNC_MVEX, 0x6f, 1, 1, -1, 0, F_NOROUND|F_INT, 1, 4, 0, { K_MEM, K_ZMM } },
++  { "vmovdqa32", KNC_MVEX, 0x7f, 1, 1, -1, 0, F_NOROUND|F_INT, 2, 4, 0, { K_ZMM, K_MEM } },
++  { "vmovdqa64", KNC_MVEX, 0x6f, 1, 1, -1, 0, F_W1|F_64|F_NOROUND|F_INT, 0, 0, 0, { K_ZMM, K_ZMM } },
++  { "vmovdqa64", KNC_MVEX, 0x6f, 1, 1, -1, 0, F_W1|F_64|F_NOROUND|F_INT, 1, 3, 0, { K_MEM, K_ZMM } },
++  { "vmovdqa64", KNC_MVEX, 0x7f, 1, 1, -1, 0, F_W1|F_64|F_NOROUND|F_INT, 2, 3, 0, { K_ZMM, K_MEM } },
++  { "vmovnrapd", KNC_MVEX, 0x29, 2, 1, -1, 0, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 2, 3, 0, { K_ZMM, K_MEM } },
++  { "vmovnraps", KNC_MVEX, 0x29, 3, 1, -1, 0, F_NOROUND|F_NOEH|F_FP, 2, 4, 0, { K_ZMM, K_MEM } },
++  { "vmovnrngoapd", KNC_MVEX, 0x29, 2, 1, -1, 0, F_W1|F_64|F_NOROUND|F_EH1|F_FP, 2, 3, 0, { K_ZMM, K_MEM } },
++  { "vmovnrngoaps", KNC_MVEX, 0x29, 3, 1, -1, 0, F_NOROUND|F_EH1|F_FP, 2, 4, 0, { K_ZMM, K_MEM } },
++  { "vmulpd", KNC_MVEX, 0x59, 1, 1, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vmulpd", KNC_MVEX, 0x59, 1, 1, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vmulps", KNC_MVEX, 0x59, 0, 1, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vmulps", KNC_MVEX, 0x59, 0, 1, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vpackstorehd", KNC_MVEX, 0xd4, 1, 2, -1, 0, F_NOROUND|F_INT, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpackstorehpd", KNC_MVEX, 0xd5, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_FP, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpackstorehps", KNC_MVEX, 0xd5, 1, 2, -1, 0, F_NOROUND|F_FP, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpackstorehq", KNC_MVEX, 0xd4, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_INT, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpackstoreld", KNC_MVEX, 0xd0, 1, 2, -1, 0, F_NOROUND|F_INT, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpackstorelpd", KNC_MVEX, 0xd1, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_FP, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpackstorelps", KNC_MVEX, 0xd1, 1, 2, -1, 0, F_NOROUND|F_FP, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpackstorelq", KNC_MVEX, 0xd0, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_INT, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpadcd", KNC_MVEX, 0x5c, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_MASK, K_ZMM } },
++  { "vpaddd", KNC_MVEX, 0xfe, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpaddsetcd", KNC_MVEX, 0x5d, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_MASK, K_ZMM } },
++  { "vpaddsetsd", KNC_MVEX, 0xcd, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpandd", KNC_MVEX, 0xdb, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpandq", KNC_MVEX, 0xdb, 1, 1, -1, 1, F_W1|F_64|F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpandnd", KNC_MVEX, 0xdf, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpandnq", KNC_MVEX, 0xdf, 1, 1, -1, 1, F_W1|F_64|F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpblendmd", KNC_MVEX, 0x64, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpblendmq", KNC_MVEX, 0x64, 1, 2, -1, 1, F_W1|F_64|F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpbroadcastd", KNC_MVEX, 0x58, 1, 2, -1, 0, F_NOROUND|F_NOBCST|F_INT, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vpbroadcastq", KNC_MVEX, 0x59, 1, 2, -1, 0, F_W1|F_64|F_NOROUND|F_NOBCST|F_INT, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vpcmpeqd", KNC_MVEX, 0x76, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpcmpgtd", KNC_MVEX, 0x66, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpcmpled", KNC_MVEX, 0x1f, 1, 3, 2, 1, F_NOROUND|F_IMMEXT|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpcmpltd", KNC_MVEX, 0x74, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpcmpneqd", KNC_MVEX, 0x1f, 1, 3, 4, 1, F_NOROUND|F_IMMEXT|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpcmpnled", KNC_MVEX, 0x66, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpcmpnltd", KNC_MVEX, 0x1f, 1, 3, 5, 1, F_NOROUND|F_IMMEXT|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpcmpd", KNC_MVEX, 0x1f, 1, 3, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpcmpud", KNC_MVEX, 0x1e, 1, 3, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpermd", KNC_MVEX, 0x36, 1, 2, -1, 1, F_NOSWIZ|F_NOROUND, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpermf32x4", KNC_MVEX, 0x07, 1, 3, -1, 0, F_NOSWIZ|F_NOROUND, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vpgatherdd", KNC_MVEX, 0x90, 1, 2, -1, 0, F_NODEFMASK|F_VSIB|F_INT, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vpgatherdq", KNC_MVEX, 0x90, 1, 2, -1, 0, F_W1|F_64|F_NODEFMASK|F_VSIB|F_INT, 1, 0, 0, { K_MEM, K_ZMM } },
++  { "vpmadd231d", KNC_MVEX, 0xb5, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpmadd233d", KNC_MVEX, 0xb4, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 2, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpmaxsd", KNC_MVEX, 0x3d, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpmaxud", KNC_MVEX, 0x3f, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpminsd", KNC_MVEX, 0x39, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpminud", KNC_MVEX, 0x3b, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpmulhd", KNC_MVEX, 0x87, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpmulhud", KNC_MVEX, 0x86, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpmulld", KNC_MVEX, 0x40, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpord", KNC_MVEX, 0xeb, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vporq", KNC_MVEX, 0xeb, 1, 1, -1, 1, F_W1|F_64|F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpsbbd", KNC_MVEX, 0x5e, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_MASK, K_ZMM } },
++  { "vpsbbrd", KNC_MVEX, 0x6e, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_MASK, K_ZMM } },
++  { "vpscatterdd", KNC_MVEX, 0xa0, 1, 2, -1, 0, F_NODEFMASK|F_VSIB|F_INT, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpscatterdq", KNC_MVEX, 0xa0, 1, 2, -1, 0, F_W1|F_64|F_NODEFMASK|F_VSIB|F_INT, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vpshufd", KNC_MVEX, 0x70, 1, 1, -1, 0, F_NOSWIZ|F_NOROUND, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vpslld", KNC_MVEX, 0x72, 1, 1, 6, 2, F_NOROUND|F_INT, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vpsllvd", KNC_MVEX, 0x47, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpsrad", KNC_MVEX, 0x72, 1, 1, 4, 2, F_NOROUND|F_INT, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vpsravd", KNC_MVEX, 0x46, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpsrld", KNC_MVEX, 0x72, 1, 1, 2, 2, F_NOROUND|F_INT, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vpsrlvd", KNC_MVEX, 0x45, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpsubd", KNC_MVEX, 0xfa, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpsubrd", KNC_MVEX, 0x6c, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpsubrsetbd", KNC_MVEX, 0x6f, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_MASK, K_ZMM } },
++  { "vpsubsetbd", KNC_MVEX, 0x5f, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_MASK, K_ZMM } },
++  { "vptestmd", KNC_MVEX, 0x27, 1, 2, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_MASK } },
++  { "vpxord", KNC_MVEX, 0xef, 1, 1, -1, 1, F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vpxorq", KNC_MVEX, 0xef, 1, 1, -1, 1, F_W1|F_64|F_NOROUND|F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vrcp23ps", KNC_MVEX, 0xca, 1, 2, -1, 0, F_NOSWIZ|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM } },
++  { "vrcp23ps", KNC_MVEX, 0xca, 1, 2, -1, 0, F_NOSWIZ|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM } },
++  { "vrndfxpntpd", KNC_MVEX, 0x52, 1, 3, -1, 0, F_W1|F_64|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vrndfxpntpd", KNC_MVEX, 0x52, 1, 3, -1, 0, F_W1|F_64|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vrndfxpntps", KNC_MVEX, 0x52, 1, 3, -1, 0, F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vrndfxpntps", KNC_MVEX, 0x52, 1, 3, -1, 0, F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_IMM8, K_MEM|K_ZMM, K_ZMM } },
++  { "vrsqrt23ps", KNC_MVEX, 0xcb, 1, 2, -1, 0, F_NOSWIZ|F_NOROUND|F_NOEH|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM } },
++  { "vrsqrt23ps", KNC_MVEX, 0xcb, 1, 2, -1, 0, F_NOSWIZ|F_NOROUND|F_SAEONLY|F_FP, 0, 0, 0, { K_RC, K_MEM|K_ZMM, K_ZMM } },
++  { "vscaleps", KNC_MVEX, 0x84, 1, 2, -1, 1, F_INT, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vscaleps", KNC_MVEX, 0x84, 1, 2, -1, 1, F_NOSWIZ|F_INT, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vscatterdpd", KNC_MVEX, 0xa2, 1, 2, -1, 0, F_W1|F_64|F_NODEFMASK|F_VSIB|F_FP, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vscatterdps", KNC_MVEX, 0xa2, 1, 2, -1, 0, F_NODEFMASK|F_VSIB|F_FP, 2, 0, 0, { K_ZMM, K_MEM } },
++  { "vscatterpf0dps", KNC_MVEX, 0xc6, 1, 2, 5, 0, F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM } },
++  { "vscatterpf0hintdpd", KNC_MVEX, 0xc6, 1, 2, 4, 0, F_W1|F_64|F_NODEFMASK|F_VSIB|F_FP, 2, 0, 0, { K_MEM } },
++  { "vscatterpf0hintdps", KNC_MVEX, 0xc6, 1, 2, 4, 0, F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM } },
++  { "vscatterpf1dps", KNC_MVEX, 0xc6, 1, 2, 6, 0, F_NODEFMASK|F_VSIB|F_FP, 1, 0, 0, { K_MEM } },
++  { "vsubpd", KNC_MVEX, 0x5c, 1, 1, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vsubpd", KNC_MVEX, 0x5c, 1, 1, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vsubps", KNC_MVEX, 0x5c, 0, 1, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vsubps", KNC_MVEX, 0x5c, 0, 1, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vsubrpd", KNC_MVEX, 0x6d, 1, 2, -1, 1, F_W1|F_64|F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vsubrpd", KNC_MVEX, 0x6d, 1, 2, -1, 1, F_W1|F_64|F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++  { "vsubrps", KNC_MVEX, 0x6d, 1, 2, -1, 1, F_FP, 0, 0, 0, { K_MEM|K_ZMM, K_ZMM, K_ZMM } },
++  { "vsubrps", KNC_MVEX, 0x6d, 1, 2, -1, 1, F_NOSWIZ|F_FP, 0, 0, 0, { K_RC, K_ZMM, K_ZMM, K_ZMM } },
++};
++
++/* Swizzle and conversion names; one row per { registers, sources, loads,
++   stores }, value -1 = not available.  shift is log2 of the disp8 unit.  */
++struct knc_swiz
++{
++  const char *name;
++  signed char size;		/* element size it applies to, 0 = any */
++  signed char fponly, bcst;
++  signed char reg;
++  signed char src, src_shift;
++  signed char load, load_shift;	/* shift is added to memshift */
++  signed char store;		/* same shift as load */
++};
++
++static const struct knc_swiz knc_swizzles[] =
++{
++  { "dcba",    0, 0, 0,  0, -1, 0, -1, 0, -1 },
++  { "cdab",    0, 0, 0,  1, -1, 0, -1, 0, -1 },
++  { "badc",    0, 0, 0,  2, -1, 0, -1, 0, -1 },
++  { "dacb",    0, 0, 0,  3, -1, 0, -1, 0, -1 },
++  { "aaaa",    0, 0, 0,  4, -1, 0, -1, 0, -1 },
++  { "bbbb",    0, 0, 0,  5, -1, 0, -1, 0, -1 },
++  { "cccc",    0, 0, 0,  6, -1, 0, -1, 0, -1 },
++  { "dddd",    0, 0, 0,  7, -1, 0, -1, 0, -1 },
++  { "16to16", 32, 0, 1, -1,  0, 6,  0, 2, -1 },
++  { "1to16",  32, 0, 1, -1,  1, 2, -1, 0, -1 },
++  { "4to16",  32, 0, 1, -1,  2, 4, -1, 0, -1 },
++  { "8to8",   64, 0, 1, -1,  0, 6,  0, 3, -1 },
++  { "1to8",   64, 0, 1, -1,  1, 3, -1, 0, -1 },
++  { "4to8",   64, 0, 1, -1,  2, 5, -1, 0, -1 },
++  { "float16",32, 1, 0, -1,  3, 5,  3, 1,  3 },
++  { "uint8",  32, 0, 0, -1,  4, 4,  4, 0,  4 },
++  { "sint8",  32, 0, 0, -1,  5, 4,  5, 0,  5 },
++  { "uint16", 32, 0, 0, -1,  6, 5,  6, 1,  6 },
++  { "sint16", 32, 0, 0, -1,  7, 5,  7, 1,  7 },
++};
++
++static const char *const knc_rc_names[] =
++{ "rn", "rd", "ru", "rz", "rn-sae", "rd-sae", "ru-sae", "rz-sae" };
+--- a/opcodes/i386-knc-dis.c	1970-01-01 00:00:00.000000000 +0000
++++ b/opcodes/i386-knc-dis.c
+@@ -0,0 +1,394 @@
++/* Knights Corner (IMCI) disassembly, AT&T syntax.  Included by i386-dis.c.
++   MVEX is EVEX's 0x62 prefix with the fixed bit of byte 2 clear.  GPLv3+.  */
++
++#include "i386-knc.h"
++
++static const char knc_r64[17][4] =
++{ "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi",
++  "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rip" };
++static const char knc_r32[16][5] =
++{ "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
++  "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d" };
++
++static void
++knc_reg (char *buf, unsigned int kind, int n)
++{
++  if (kind & K_ZMM)
++    sprintf (buf, "%%%s%d", kind & K_YMM ? "ymm" : "zmm", n);
++  else if (kind & K_MASK)
++    sprintf (buf, "%%k%d", n & 7);
++  else
++    sprintf (buf, "%%%s", kind & K_R64 ? knc_r64[n & 15] : knc_r32[n & 15]);
++}
++
++/* Returns the instruction length, or 0 if this is not an IMCI instruction
++   (nothing has been printed then).  */
++
++static int
++print_insn_knc (bfd_vma pc, disassemble_info *info)
++{
++  bfd_byte b[20];
++  int len, p = 0, start, map, pp, w, v, R, X, B, R2, V2, eh = 0, swiz = 0, mask = 0;
++  int opcode, modrm = 0, mod = 3, reg = 0, rm = 0, base = -1, index = -1, scale = 0;
++  int seg = 0, shift = 0, dsize = 0, imm = -1, n;
++  bool mvex, a32 = false, isreg, target_known = false;
++  bfd_signed_vma disp = 0;
++  bfd_vma target = 0;
++  unsigned int k;
++  const struct knc_insn *t = NULL, *u;
++  char rms[80], r1[12], r2[12], out[200];
++  const char *swname = NULL, *rcname = NULL;
++
++  if (info->mach & bfd_mach_i386_i386)
++    return 0;
++  for (len = 0; len < 18; len++)
++    if (info->read_memory_func (pc + len, b + len, 1, info) != 0)
++      break;
++  memset (b + len, 0, sizeof (b) - len);
++
++  for (;; p++)
++    if (p < 4 && (b[p] == 0x64 || b[p] == 0x65 || b[p] == 0x2e
++		  || b[p] == 0x3e || b[p] == 0x26 || b[p] == 0x36))
++      seg = b[p];
++    else if (p < 4 && b[p] == 0x67)
++      a32 = true;
++    else
++      break;
++  start = p;
++
++  if (b[p] == 0x62 && !(b[p + 2] & 4))
++    {
++      mvex = true;
++      R = !(b[p + 1] & 0x80);
++      X = !(b[p + 1] & 0x40);
++      B = !(b[p + 1] & 0x20);
++      R2 = !(b[p + 1] & 0x10);
++      map = b[p + 1] & 15;
++      w = b[p + 2] >> 7;
++      v = ~(b[p + 2] >> 3) & 15;
++      pp = b[p + 2] & 3;
++      eh = b[p + 3] >> 7;
++      swiz = b[p + 3] >> 4 & 7;
++      V2 = !(b[p + 3] & 8);
++      mask = b[p + 3] & 7;
++      p += 4;
++    }
++  else if (b[p] == 0xc5 || b[p] == 0xc4)
++    {
++      int c = b[p] == 0xc5 ? 1 : 2;
++
++      mvex = false;
++      R = !(b[p + 1] & 0x80);
++      X = c == 2 && !(b[p + 1] & 0x40);
++      B = c == 2 && !(b[p + 1] & 0x20);
++      map = c == 2 ? b[p + 1] & 31 : 1;
++      w = c == 2 && (b[p + 2] & 0x80);
++      v = ~(b[p + c] >> 3) & 15;
++      pp = b[p + c] & 3;
++      R2 = V2 = 0;
++      if (b[p + c] & 4)
++	return 0;
++      p += c + 1;
++    }
++  else
++    return 0;
++  opcode = b[p++];
++
++  /* Mask jumps, short and near.  */
++  if (!mvex && pp == 0 && ((map == 0 && (opcode & 0xfe) == 0x74)
++			   || (map == 1 && (opcode & 0xfe) == 0x84)))
++    {
++      if (map == 0)
++	disp = (signed char) b[p++];
++      else
++	{
++	  disp = (int) bfd_getl32 (b + p);
++	  p += 4;
++	}
++      if (p > len || v > 7)
++	return 0;
++      info->fprintf_styled_func (info->stream, dis_style_mnemonic, "%-6s ",
++				 opcode & 1 ? "jknzd" : "jkzd");
++      info->bytes_per_line = 7;
++      info->target = pc + p + disp;
++      info->insn_info_valid = 1;
++      info->insn_type = dis_condbranch;
++      info->print_address_func (info->target, info);
++      info->fprintf_styled_func (info->stream, dis_style_text, ",");
++      info->fprintf_styled_func (info->stream, dis_style_register, "%%k%d", v);
++      return p;
++    }
++
++  modrm = b[p++];
++  mod = modrm >> 6;
++  reg = modrm >> 3 & 7;
++  rm = modrm & 7;
++  isreg = mod == 3;
++
++  for (k = 0; k < ARRAY_SIZE (knc_insns) && !t; k++)
++    {
++      int j;
++      bool rmmem = false, rmreg = false;
++
++      u = &knc_insns[k];
++      if (u->opcode != opcode || u->pp != pp || u->map != map
++	  || (u->op[0] & K_RC) || (u->op[1] & K_RC) || u->enc == KNC_JK)
++	continue;
++      if (u->enc == KNC_PREFETCH ? isreg : (u->enc == KNC_MVEX) != mvex)
++	continue;
++      if (!(u->flags & F_SCALAR) && w != ((u->flags & F_W1) != 0))
++	continue;
++      if (u->ext >= 0 && !(u->flags & F_IMMEXT) && u->ext != reg)
++	continue;
++      if ((u->flags & F_EH1) && !eh)
++	continue;
++      if ((u->flags & F_NOEH) && u->mem && eh)
++	continue;
++      if (!u->vvvv && (v || (V2 && !(u->flags & F_VSIB))))
++	continue;
++      for (j = 0; j < 5; j++)
++	if (u->op[j] & K_MEM)
++	  rmmem = true;
++      /* With no memory operand, or an either/or one, rm may be a register.  */
++      if (!rmmem || (u->op[0] & (K_MEM | K_ZMM)) == (K_MEM | K_ZMM)
++	  || (u->op[1] & (K_MEM | K_ZMM)) == (K_MEM | K_ZMM))
++	rmreg = true;
++      if (isreg ? !rmreg : !rmmem)
++	continue;
++      if (u->enc == KNC_VEX && (u->op[0] | u->op[1]) & K_MASK
++	  && ((!u->vvvv && u->op[0] == K_MASK && B) || (u->vvvv && v > 7)))
++	continue;
++      t = u;
++    }
++  if (!t)
++    return 0;
++
++  /* The address, then the immediate.  */
++  if (!isreg)
++    {
++      int unit;
++
++      if (rm == 4)
++	{
++	  int sib = b[p++];
++
++	  scale = sib >> 6;
++	  index = (sib >> 3 & 7) | X << 3;
++	  base = (sib & 7) | B << 3;
++	  if (t->flags & F_VSIB)
++	    index |= V2 << 4;
++	  else if (index == 4)
++	    index = -1;
++	  if ((sib & 7) == 5 && mod == 0)
++	    base = -1;
++	}
++      else if (t->flags & F_VSIB)
++	return 0;
++      else
++	base = rm | B << 3;
++      if (mod == 0 && rm == 5)
++	base = 16;
++      dsize = mod == 1 ? 1 : mod == 2 || base < 0 || base == 16 ? 4 : 0;
++
++      unit = t->flags & F_64 || t->bcast == 3 ? 64 : 32;
++      if (t->enc == KNC_PREFETCH)
++	shift = mvex ? 6 : 0;
++      else
++	shift = t->mem ? t->memshift + (t->flags & F_64 ? 3 : 2)
++		       : t->bcast == 3 ? 5 : 6;
++      if (swiz)
++	{
++	  for (k = 0; k < ARRAY_SIZE (knc_swizzles); k++)
++	    {
++	      const struct knc_swiz *s = &knc_swizzles[k];
++
++	      if ((s->size && s->size != unit) || (s->fponly && !(t->flags & F_FP))
++		  || swiz != (t->mem == 1 ? s->load : t->mem ? s->store : s->src))
++		continue;
++	      swname = s->name;
++	      shift = t->mem ? t->memshift + s->load_shift
++			     : s->src_shift - (t->bcast == 3);
++	    }
++	  if (!swname || (t->flags & F_NOSWIZ))
++	    return 0;
++	}
++      if (dsize == 1)
++	disp = (bfd_signed_vma) (signed char) b[p] * (1 << shift);
++      else if (dsize == 4)
++	disp = (int) bfd_getl32 (b + p);
++      p += dsize;
++    }
++  else if (eh && !(t->flags & F_NOROUND) && t->enc == KNC_MVEX)
++    {
++      rcname = knc_rc_names[swiz];
++      eh = 0;
++    }
++  else
++    {
++      if (eh && swiz == 4 && t + 1 < knc_insns + ARRAY_SIZE (knc_insns)
++	  && strcmp (t[1].name, t->name) == 0 && (t[1].flags & F_SAEONLY))
++	{
++	  rcname = "sae";
++	  eh = 0;
++	}
++      else if (swiz)
++	{
++	  if (t->flags & F_NOSWIZ)
++	    return 0;
++	  for (k = 0; k < 8; k++)
++	    if (knc_swizzles[k].reg == swiz)
++	      swname = knc_swizzles[k].name;
++	}
++    }
++
++  for (n = 0; n < 5; n++)
++    if (t->op[n] & K_IMM8)
++      break;
++  if (n < 5 || (t->flags & F_IMMEXT))
++    imm = b[p++];
++  if (p > len)
++    return 0;
++
++  /* vcmpeqps and friends share an opcode; the immediate selects the name.  */
++  if (t->flags & F_IMMEXT)
++    {
++      const struct knc_insn *generic = NULL;
++
++      for (u = t, t = NULL; u < knc_insns + ARRAY_SIZE (knc_insns); u++)
++	{
++	  if (u->opcode != opcode || u->pp != pp || u->map != map
++	      || u->enc != KNC_MVEX || w != ((u->flags & F_W1) != 0)
++	      || (u->op[0] & K_RC))
++	    continue;
++	  if (!(u->flags & F_IMMEXT))
++	    generic = u;
++	  else if (u->ext == imm && !t)
++	    t = u;
++	}
++      if (!t)
++	t = generic;
++      if (!t)
++	return 0;
++    }
++
++  /* Operand strings.  */
++  if (isreg)
++    {
++      unsigned int kind = 0;
++
++      for (n = 0; n < 5; n++)
++	if (t->op[n] & ~(K_IMM8 | K_RC))
++	  {
++	    kind = t->op[n];
++	    break;
++	  }
++      if ((kind & (K_R32 | K_R64)) == (K_R32 | K_R64))
++	kind = w ? K_R64 : K_R32;
++      knc_reg (rms, kind, rm | B << 3 | (mvex && X) << 4);
++      /* {sae} goes before an immediate, {rn} etc. after it.  */
++      if (rcname && !((t->flags & F_NOROUND) && imm >= 0 && !(t->flags & F_IMMEXT)))
++	{
++	  memmove (rms + strlen (rcname) + 3, rms, strlen (rms) + 1);
++	  rms[0] = '{';
++	  memcpy (rms + 1, rcname, strlen (rcname));
++	  memcpy (rms + 1 + strlen (rcname), "},", 2);
++	}
++    }
++  else
++    {
++      char *q = rms;
++
++      if (seg)
++	q += sprintf (q, "%%%s:", seg == 0x64 ? "fs" : seg == 0x65 ? "gs"
++		      : seg == 0x2e ? "cs" : seg == 0x3e ? "ds"
++		      : seg == 0x26 ? "es" : "ss");
++      if (dsize)
++	q += sprintf (q, disp < 0 ? "-0x%lx" : "0x%lx",
++		      (unsigned long) (disp < 0 ? -disp : disp));
++      if (base >= 0 || index >= 0 || (a32 && base < 0))
++	{
++	  *q++ = '(';
++	  if (base >= 0)
++	    q += sprintf (q, "%%%s", a32 && base < 16 ? knc_r32[base] : knc_r64[base]);
++	  if (index >= 0)
++	    {
++	      if (t->flags & F_VSIB)
++		q += sprintf (q, ",%%zmm%d", index);
++	      else
++		q += sprintf (q, ",%%%s", a32 ? knc_r32[index] : knc_r64[index]);
++	      q += sprintf (q, ",%d", 1 << scale);
++	    }
++	  *q++ = ')';
++	  *q = '\0';
++	}
++      if (base == 16)
++	{
++	  target = pc + p + disp;
++	  target_known = true;
++	}
++    }
++  /* A store names its conversion on the register, a load on the address.  */
++  if (eh)
++    if (!(t->flags & F_EH1))
++      strcat (rms, "{eh}");
++  if (swname && t->mem != 2)
++    sprintf (rms + strlen (rms), "{%s}", swname);
++
++  {
++    /* Which table operand is which: see knc_emit in gas.  */
++    const char *role[3];
++    unsigned int kinds[3];
++    int m = 0, j = 0;
++    char *q = out;
++
++    for (n = 0; n < 5; n++)
++      if (t->op[n] & ~(K_IMM8 | K_RC))
++	{
++	  kinds[m] = t->op[n];
++	  if (t->flags & F_SCALAR)
++	    kinds[m] = w ? K_R64 : K_R32;
++	  m++;
++	}
++    r1[0] = r2[0] = '\0';
++    if (t->mem == 2 && m == 2)
++      {
++	knc_reg (r1, kinds[0], reg | R << 3 | R2 << 4);
++	role[j++] = r1;
++      }
++    role[j++] = rms;
++    if (t->vvvv)
++      {
++	knc_reg (r2, kinds[j], v | V2 << 4);
++	role[j++] = r2;
++      }
++    if (j < m)
++      {
++	knc_reg (r1, kinds[j], reg | R << 3 | R2 << 4);
++	role[j++] = r1;
++      }
++
++    if (imm >= 0 && !(t->flags & F_IMMEXT))
++      q += sprintf (q, rcname && (t->flags & F_NOROUND) ? "{sae},$0x%x," : "$0x%x,", imm);
++    for (n = 0; n < j; n++)
++      {
++	q += sprintf (q, "%s%s", n ? "," : "", role[n]);
++	if (n == 0 && t->mem == 2 && swname)
++	  q += sprintf (q, "{%s}", swname);
++      }
++    if (mask)
++      sprintf (q, "{%%k%d}", mask);
++  }
++
++  info->bytes_per_line = 7;
++  info->insn_info_valid = 1;
++  info->insn_type = isreg ? dis_nonbranch : dis_dref;
++  info->fprintf_styled_func (info->stream, dis_style_mnemonic, "%-6s ", t->name);
++  info->fprintf_styled_func (info->stream, dis_style_text, "%s", out);
++  if (target_known)
++    {
++      info->fprintf_styled_func (info->stream, dis_style_comment_start, "        # ");
++      info->print_address_func (target, info);
++    }
++  (void) start;
++  return p;
++}
+--- a/opcodes/i386-dis.c
++++ b/opcodes/i386-dis.c
+@@ -10561,9 +10561,24 @@
+   return print_insn (pc, info, 1);
+ }
+ 
++#ifdef KNC_TARGET
++#include "i386-knc-dis.c"
++#endif
++
+ int
+ print_insn_i386 (bfd_vma pc, disassemble_info *info)
+ {
++#ifdef KNC_TARGET
++  /* IMCI first: some mask instructions share their encoding with AVX-512.  */
++  if (!info->disassembler_options
++      || !strstr (info->disassembler_options, "intel"))
++    {
++      int len = print_insn_knc (pc, info);
++
++      if (len)
++	return len;
++    }
++#endif
+   return print_insn (pc, info, -1);
+ }
+ 
+--- a/opcodes/configure
++++ b/opcodes/configure
+@@ -14321,6 +14321,14 @@
+ 
+ 
+ 
++# Knights Corner: disassemble IMCI (MVEX) instead of AVX-512.
++case "${target}" in
++  x86_64-*-*gnuknc)
++
++$as_echo "#define KNC_TARGET 1" >>confdefs.h
++ ;;
++esac
++
+ # target-specific stuff:
+ 
+ # Canonicalize the secondary target names.
+--- a/opcodes/configure.ac
++++ b/opcodes/configure.ac
+@@ -218,6 +218,12 @@
+ AC_SUBST(SHARED_LIBADD)
+ AC_SUBST(SHARED_DEPENDENCIES)
+ 
++# Knights Corner: disassemble IMCI (MVEX) instead of AVX-512.
++case "${target}" in
++  x86_64-*-*gnuknc)
++    AC_DEFINE(KNC_TARGET, 1, [Define for the Knights Corner target.]) ;;
++esac
++
+ # target-specific stuff:
+ 
+ # Canonicalize the secondary target names.
+--- a/opcodes/config.in
++++ b/opcodes/config.in
+@@ -50,6 +50,9 @@
+    don't. */
+ #undef HAVE_DECL_VSNPRINTF
+ 
++/* Define for the Knights Corner target. */
++#undef KNC_TARGET
++
+ /* Define to 1 if you have the <dlfcn.h> header file. */
+ #undef HAVE_DLFCN_H
+ 

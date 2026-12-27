@@ -1,0 +1,3 @@
+# Xeon Phi cards (MPSS 3.8.6 card OS runs OpenSSH 7.4)
+Host mic* *-mic* 172.31.*
+    StrictHostKeyChecking accept-new

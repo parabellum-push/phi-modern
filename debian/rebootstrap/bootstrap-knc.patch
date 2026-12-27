@@ -1,0 +1,538 @@
+diff --git a/bootstrap.sh b/bootstrap.sh
+index 1d77b93..139dc9e 100755
+--- a/bootstrap.sh
++++ b/bootstrap.sh
+@@ -133,6 +133,10 @@ check_arch() {
+ 			"csky:ELF 32-bit LSB relocatable, *unknown arch 0xfc* version 1 (SYSV)"*|"csky:ELF 32-bit LSB relocatable, C-SKY processor family, version 1 (SYSV)"*)
+ 				return 0
+ 			;;
++			"knc:ELF 64-bit LSB relocatable, x86-64, version 1 (SYSV)"*)
++				# knc keeps EM_X86_64 objects; the ABI differs only in codegen
++				return 0
++			;;
+ 			"mips64r6el:ELF 32-bit LSB relocatable, MIPS, MIPS64 rel6 version 1 (SYSV)"*)
+ 				# elf-arch only recognizes some of the binaries but not others.
+ 				return 0
+@@ -199,6 +203,11 @@ drop_privs() {
+ 
+ DEFAULT_GCC_VER=$(apt-cache depends gcc | sed 's/^ *Depends: gcc-\([0-9.]*\)$/\1/;t;d')
+ : "${GCC_VER:="$DEFAULT_GCC_VER"}"
++if test "$HOST_ARCH" = knc; then
++	# symbols files carry amd64/!amd64 qualifiers that knc never matches;
++	# this overrides even an explicit dpkg-gensymbols -c4 in debian/rules
++	export DPKG_GENSYMBOLS_CHECK_LEVEL=0
++fi
+ 
+ obtain_source_package() {
+ 	local use_experimental
+@@ -545,7 +554,7 @@ check_binNMU() {
+ 
+ PROGRESS_MARK=1
+ progress_mark() {
+-	echo "progress-mark:$PROGRESS_MARK:$*"
++	echo "progress-mark:$PROGRESS_MARK:$*:$(date +%T)"
+ 	PROGRESS_MARK=$((PROGRESS_MARK + 1))
+ }
+ 
+@@ -636,7 +645,31 @@ add_automatic acl
+ add_automatic apt
+ add_automatic attr
+ 
++# libev (and its copies): x86_64 fence without SSE2's mfence (#UD on Knights Corner)
++knc_ecb_fence() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: $1: mfence -> lock orl"
++	drop_privs sed -i -e 's/__asm__ __volatile__ ("mfence" /__asm__ __volatile__ ("lock; orl $0, (%%rsp)" /' "$1"
++	grep -q 'lock; orl $0, (%%rsp)' "$1" && ! grep -q '"mfence"' "$1"
++}
++patch_7zip() {
++	drop_privs sed -i -e 's/$(MAKE) -C/$(MAKE) -j8 -C/' debian/rules # Debian builds it one file at a time
++	echo "knc: x86-64 without SSE and prefetch: no intrinsics (7zip takes SSE2 for granted on amd64)"
++	drop_privs sed -i -e 's/^#if defined(MY_CPU_X86) || defined(MY_CPU_AMD64)$/#if (defined(MY_CPU_X86) || defined(MY_CPU_AMD64)) \&\& !defined(__KNC_ABI__)/' \
++		-e 's/^    || defined(MY_CPU_AMD64) \\$/    || defined(MY_CPU_AMD64) \&\& !defined(__KNC_ABI__) \\/' C/CpuArch.h
++	drop_privs sed -i -e 's/^#if defined(MY_CPU_AMD64)  \\$/#if defined(MY_CPU_AMD64) \&\& !defined(__KNC_ABI__) \\/' CPP/7zip/Compress/LzxDecoder.cpp
++	drop_privs sed -i -e 's/^  #if defined(MY_CPU_AMD64)$/  #if defined(MY_CPU_AMD64) \&\& !defined(__KNC_ABI__)/' CPP/7zip/Compress/XpressDecoder.cpp
++	test "$(cat C/CpuArch.h CPP/7zip/Compress/LzxDecoder.cpp CPP/7zip/Compress/XpressDecoder.cpp | grep -c __KNC_ABI__)" = 4
++}
++patch_fastfetch() {
++	echo "knc: only what a card without a desktop can use"
++	drop_privs sed -i -e '/^Build-Depends:/,/^[A-Z][A-Za-z-]*:/{/^Build-Depends:/!{/^[A-Z]/!d}}' \
++		-e 's/^Build-Depends:.*/Build-Depends: cmake, debhelper-compat (= 13), libyyjson-dev, zlib1g-dev, pkgconf/' debian/control
++	drop_privs sed -i -e 's/-DBUILD_TESTS=ON/-DBUILD_TESTS=OFF -DENABLE_IMAGE_LOGO=OFF -DENABLE_LUA=OFF -DENABLE_LIBZFS=OFF -DENABLE_LTO=OFF/' debian/rules
++	sed -n '/^Build-Depends/,/^Standards/p' debian/control
++}
+ patch_audit() {
++	knc_ecb_fence src/libev/ev.c
+ 	echo "fix FTCBFS #1156154"
+ 	drop_privs patch -p1 <<'EOF'
+ --- a/lib/Makefile.am
+@@ -655,8 +688,8 @@ patch_audit() {
+ +gen_loongarch64_tables_h$(BUILD_EXEEXT): LDFLAGS=$(LDFLAGS_FOR_BUILD)
+  loongarch64_tables.h: gen_loongarch64_tables_h Makefile
+  	./gen_loongarch64_tables_h --lowercase --i2s --s2i loongarch64_syscall > $@
+-EOF
+  endif
++EOF
+ }
+ 
+ add_automatic base-files
+@@ -706,6 +739,15 @@ EOF
+ 			regenerate_control=1
+ 		;;
+ 	esac
++	if test "$HOST_ARCH" = knc; then
++		echo "knc: native binutils package entry; no gprofng (not in gprofng_archs, but configure builds it on x86_64)"
++		drop_privs sed -i -e '/^#NATIVE_ARCHS +=/aNATIVE_ARCHS += knc' -e 's/^CONFARGS += --disable-werror$/& --disable-gprofng/' debian/rules
++		grep -q '^NATIVE_ARCHS += knc' debian/rules && grep -q 'werror --disable-gprofng' debian/rules
++		echo "knc: IMCI (MVEX) vector instructions in gas and the disassembler"
++		drop_privs patch -p1 < /rb/knc/binutils-knc.diff
++		drop_privs sed -i -e '1s/(\([^)]*\))/(\1+knc2)/' debian/changelog
++		head -1 debian/changelog
++	fi
+ 	echo "temporarily skipping binutils-common dependency on binutils-for-host #1094189"
+ 	drop_privs sed -i -e '/^Package: binutils-for-host/,/^$/s/binutils-common[^,]*,/,/' debian/control.in
+ 	regenerate_control=1
+@@ -832,16 +874,16 @@ patch_build_essential() {
+  		debian/$$p/usr/share/$$p; \
+ --- a/list
+ +++ b/list
+-@@ -33,13 +33,15 @@
+- libc6-dev-sparc64 [sparc]
+-   Used only on the sparc architecture.
++@@ -30,13 +30,15 @@
++   Indirectly depended on by g++, but we'll ignore
++   it since libc6-dev is used for non-C++ programs too.
+ 
+--gcc (>= 4:14.2)
+--g++ (>= 4:14.2)
+-+gcc-for-build (>= 4:14.2)
+-+gcc-for-host (>= 4:14.2)
+-+g++-for-build (>= 4:14.2)
+-+g++-for-host (>= 4:14.2)
++-gcc (>= 4:16.1)
++-g++ (>= 4:16.1)
+++gcc-for-build (>= 4:16.1)
+++gcc-for-host (>= 4:16.1)
+++g++-for-build (>= 4:16.1)
+++g++-for-host (>= 4:16.1)
+ 
+    NOTE:
+    The libstdc++ -dev library is not needed, as g++ depends on it
+@@ -1004,6 +1046,14 @@ buildenv_diffutils() {
+ }
+ 
+ add_automatic dpkg
++patch_dpkg() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: teach dpkg the knc architecture (x86_64-linux-gnuknc)"
++	drop_privs sed -i -e 's/^x32-gnu-linux\t.*/&\nknc-gnu-linux\t\tlinux-gnuknc\t\tlinux[^-]*-gnuknc/' data/ostable
++	drop_privs sed -i -e 's/^x32-gnu-linux-amd64\t.*/&\nknc-gnu-linux-amd64\t\tknc/' data/tupletable
++	grep -q gnuknc data/ostable && grep -q knc-gnu-linux-amd64 data/tupletable
++	drop_privs sh /rb/knc/dpkg-buildflags-knc.sh scripts/Dpkg/Vendor/Debian.pm
++}
+ add_automatic e2fsprogs
+ add_automatic expat
+ add_automatic file
+@@ -2744,7 +2794,141 @@ buildenv_gcc_15() {
+ 	echo "ignoring symbol differences #1112617"
+ 	export DPKG_GENSYMBOLS_CHECK_LEVEL=0
+ }
++# ---- knc (Knights Corner) package hooks: no SSE/CMOV, own float ABI ----
++patch_libffi() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: libffi x86-64 port for the knc ABI (floats in GPRs, no xmm)"
++	drop_privs patch -p1 < /rb/knc/libffi-knc.diff
++}
++patch_openssl() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: openssl debian-knc target, no asm (x86_64 perlasm assumes SSE2)"
++	printf '%s\n' 'my %targets = (' '	"debian-knc" => { inherit_from => [ "debian-amd64" ] },' ');' | drop_privs tee Configurations/60-debian-knc.conf >/dev/null
++	drop_privs sed -i -e '/^%:/i ifeq ($(DEB_HOST_ARCH),knc)\n\tCONFARGS += no-asm no-padlockeng\nendif\n' debian/rules
++	grep -q 'no-asm no-padlockeng' debian/rules
++}
++patch_gmp() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: gmp C only (x86_64 mpn asm uses cmov)"
++	drop_privs sed -i -e '/^%:/i ifeq ($(DEB_HOST_ARCH),knc)\n  confflags := $(filter-out --enable-fat,$(confflags)) --disable-assembly\nendif\n' debian/rules
++	grep -q 'disable-assembly' debian/rules
++}
++patch_nettle() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: nettle C only (x86_64 asm assumes SSE2, ecc asm uses cmov)"
++	drop_privs sed -i -e 's/dh_auto_configure -- --enable-fat$/dh_auto_configure -- $(if $(filter knc,$(DEB_HOST_ARCH)),--disable-assembler,--enable-fat)/' debian/rules
++	grep -q 'disable-assembler' debian/rules
++}
++patch_libgcrypt20() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: libgcrypt C only (amd64 asm assumes SSE2)"
++	drop_privs sed -i -e 's/--enable-ld-version-script --enable-static$/--enable-ld-version-script --enable-static $(if $(filter knc,$(DEB_HOST_ARCH)),--disable-asm --disable-aesni-support --disable-pclmul-support --disable-sse41-support --disable-avx-support --disable-avx2-support --disable-avx512-support --disable-shaext-support --disable-gfni-support --disable-drng-support --disable-padlock-support)/' debian/rules
++	grep -q -- '--disable-asm' debian/rules
++	# keccak.c assumes SSE2 on every x86_64 (inline movdqu on xmm)
++	drop_privs sed -i -e 's/^#if __GNUC__ >= 4 \&\& defined(__x86_64__)$/#if __GNUC__ >= 4 \&\& defined(__x86_64__) \&\& defined(__SSE2__)/' cipher/keccak.c
++	grep -q 'defined(__x86_64__) && defined(__SSE2__)' cipher/keccak.c
++}
++patch_uchardet() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: uchardet without -msse2 -mfpmath=sse"
++	drop_privs sed -i -e 's/^\(\tdh_auto_configure -- .*\)$/\1 -DCHECK_SSE2=OFF/' debian/rules
++	grep -q 'CHECK_SSE2=OFF' debian/rules
++}
++patch_perl() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: perl cross config = amd64's (same C type sizes; only float passing differs)"
++	drop_privs cp -a debian/cross/amd64 debian/cross/knc
++	drop_privs sed -i -e 's/x86_64-linux-gnu\([^a-z0-9]\|$\)/x86_64-linux-gnuknc\1/g' debian/cross/knc/*
++	grep -q 'archname=.x86_64-linux-gnuknc-thread-multi' debian/cross/knc/config.sh.static
++}
++patch_insserv() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: insserv without its x86_64 prefetcht0 inline asm"
++	drop_privs sed -i -e 's/^#if   defined(__x86_64__)$/#if   defined(__x86_64__) \&\& !defined(__KNC_ABI__)/' listing.h
++	grep -q '__KNC_ABI__' listing.h
++}
++patch_libzstd() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: zstd ZSTD_selectAddr without its x86_64 cmova inline asm"
++	drop_privs sed -i -e 's/^#if defined(__GNUC__) && defined(__x86_64__)$/#if defined(__GNUC__) \&\& defined(__x86_64__) \&\& !defined(__KNC_ABI__)/' lib/compress/zstd_compress_internal.h
++	grep -q '__KNC_ABI__' lib/compress/zstd_compress_internal.h
++}
++patch_openldap() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: openldap symbol check through the knc ld.so (the shared ld.so.cache would pick amd64 libraries)"
++	drop_privs sed -i -e 's#LD_LIBRARY_PATH=\([^ ]*\) ldd -d -r \$\$F#env LD_TRACE_LOADED_OBJECTS=1 LD_WARN=yes LD_BIND_NOW=yes /lib/ld-linux-knc.so.2 --library-path \1:/usr/lib/$(DEB_HOST_MULTIARCH) $$F#' debian/rules
++	grep -q 'ld-linux-knc.so.2 --library-path' debian/rules
++}
++patch_apt() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: apt verifies with gpgv (sqv is Rust; the amd64 one in the build container must not be picked up)"
++	drop_privs sed -i -e 's#test -e /usr/bin/sqv#false#' debian/rules
++	drop_privs sed -i -e 's#^find_program(SQV_EXECUTABLE NAMES sqv)#set(SQV_EXECUTABLE "SQV_EXECUTABLE-NOTFOUND")#' CMakeLists.txt
++	! grep -q /usr/bin/sqv debian/rules && grep -q SQV_EXECUTABLE-NOTFOUND CMakeLists.txt
++}
++patch_libev() { knc_ecb_fence ev.c; }
++patch_krb5() { knc_ecb_fence src/util/verto/ev.c; }
++patch_openssh() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: openssh sntrup761/ed25519 constant-time helpers in C (their x86_64 asm uses cmov)"
++	drop_privs sed -i -e 's/defined(__x86_64__)/(defined(__x86_64__) \&\& !defined(__KNC_ABI__))/' sntrup761.c ed25519.c
++	grep -q __KNC_ABI__ sntrup761.c && grep -q __KNC_ABI__ ed25519.c
++}
++patch_iproute2() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: iproute2 without ATM (linux-atm needs linux/atmsvc.h, gone from Linux 7.3)"
++	drop_privs sed -i -e '/^ *libatm1-dev,$/d' debian/control
++	! grep -q libatm1-dev debian/control
++}
++patch_gnutls28() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: gnutls without the x86 accelerated ciphers"
++	drop_privs sed -i -e 's/^\t\t$(CONFIGUREARGS) \\$/\t\t$(CONFIGUREARGS) $(if $(filter knc,$(DEB_HOST_ARCH)),--disable-hardware-acceleration --disable-padlock) \\/' debian/rules
++	grep -q 'disable-hardware-acceleration' debian/rules
++}
++buildenv_libzstd() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: zstd without BMI2 dispatch and x86 asm"
++	export DEB_CFLAGS_APPEND="${DEB_CFLAGS_APPEND:-} -DDYNAMIC_BMI2=0 -DZSTD_DISABLE_ASM"
++	export DEB_CXXFLAGS_APPEND="${DEB_CXXFLAGS_APPEND:-} -DDYNAMIC_BMI2=0 -DZSTD_DISABLE_ASM"
++}
++patch_gcc_knc() {
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: Knights Corner target (-march=knc -mknc-abi, x86_64-linux-gnuknc)"
++	case "$GCC_VER" in
++		16) drop_privs cp /rb/knc/gcc-knc.diff debian/patches/knc-target.diff ;;
++		17)
++			drop_privs cp /rb/knc/gcc17-knc.diff debian/patches/knc-target.diff
++			# libgcc's vector math needs -mimci, which the cross compiler here does not have: take the one of tools/build-gcc17x-cc1.sh for it
++			if test -n "${KNC_IMCI_CC:-}"; then
++				$KNC_IMCI_CC -mimci -x c -c /dev/null -o /dev/null
++				drop_privs sed -i -e '/^+\t-ffinite-math-only -fno-associative-math/a+kncvec$(objext) kncvec_s$(objext): CC = '"$KNC_IMCI_CC" \
++					-e '/^+++ b.src.libgcc.config.i386.knc.t-kncvec/{n;s/+1,4/+1,5/}' debian/patches/knc-target.diff
++				grep -A9 '^+++ .*t-kncvec' debian/patches/knc-target.diff
++			fi ;;
++		*) echo "knc: no target patch for gcc-$GCC_VER"; return 1 ;;
++	esac
++	drop_privs sed -i -e 's/^series_stamp = /debian_patches += knc-target\n\n&/' debian/rules.patch
++	# no 32-bit multilib for knc (gcc would default to m32+m64 for x86_64-*-linux*)
++	drop_privs sed -i -e 's/filter $(DEB_TARGET_GNU_TYPE), x86_64-linux-gnu x86_64-linux-gnux32 /filter $(DEB_TARGET_GNU_TYPE), x86_64-linux-gnu x86_64-linux-gnux32 x86_64-linux-gnuknc /' debian/rules2
++	grep -q 'x86_64-linux-gnux32 x86_64-linux-gnuknc' debian/rules2
++}
+ patch_gcc_16() {
++	patch_gcc_knc
++	patch_gcc_limits_h_test
++	patch_gcc_for_host_in_rtlibs
++	patch_gcc_default_pie_everywhere
++	patch_gcc_missing_symbols
++	patch_gcc_musl_x86
++	patch_gcc_target_qual
++	patch_gcc_wdotap
++}
++# knc: forky's runtime libraries (libgcc-s1, libstdc++6, ...) come from gcc-17,
++# and Multi-Arch: same needs equal versions, so the cross stages use gcc-17.
++patch_gcc_17() {
++	patch_gcc_knc
++	echo "build common libraries (rtlibs for the host architecture)"
++	drop_privs sed -i -e 's/^\s*#\?\(with_common_libs\s*:\?=\).*/\1yes/' debian/rules.defs
+ 	patch_gcc_limits_h_test
+ 	patch_gcc_for_host_in_rtlibs
+ 	patch_gcc_default_pie_everywhere
+@@ -2753,6 +2937,10 @@ patch_gcc_16() {
+ 	patch_gcc_target_qual
+ 	patch_gcc_wdotap
+ }
++buildenv_gcc_17() {
++	echo "knc: no symbols files for this architecture yet"
++	export DPKG_GENSYMBOLS_CHECK_LEVEL=0
++}
+ 
+ patch_gcc_defaults() {
+ 	regenerate_control=0
+@@ -3037,6 +3225,16 @@ EOF
+ 		drop_privs sed -i -e '/^DEB_GCC_VERSION\s*[?:]\?=/s/=.*/= '"-$GCC_VER/" debian/rules
+ 		regenerate_control=1
+ 	fi
++	if test "$HOST_ARCH" = knc; then
++		echo "knc: glibc port for Knights Corner"
++		drop_privs mkdir -p debian/patches/knc
++		drop_privs cp /rb/knc/glibc-knc.diff debian/patches/knc/knc-port.diff
++		echo "knc/knc-port.diff" | drop_privs tee -a debian/patches/series >/dev/null
++		printf '%s\n' '# Knights Corner: no SSE, no IFUNC multiarch variants' 'extra_config_options = --disable-multi-arch' 'libc_mvec = no' | drop_privs tee debian/sysdeps/knc.mk >/dev/null
++		echo "knc: own version (math fixes) so that apt takes it as an upgrade"
++		drop_privs sed -i -e '1s/(\([^)]*\))/(\1+knc1)/' debian/changelog
++		head -1 debian/changelog
++	fi
+ 	echo "Using gcc-triplet rather than gcc-for-host during stage2"
+ 	drop_privs sed -i -e '/^DEB_GCC_PKG_SUFFIX\s*[?:]\?=/s/=.*/= '"$HOST_ARCH_SUFFIX/" debian/rules
+ 	regenerate_control=1
+@@ -3143,6 +3341,11 @@ add_automatic libpng1.6
+ add_automatic libpsl
+ add_automatic libpthread-stubs
+ 
++patch_newt() {
++	echo "xhyper: newt builds its docbook tutorial; forky's docbook-utils no longer pulls the DocBook SGML DTD"
++	apt_get_install docbook
++}
++
+ patch_libselinux() {
+ 	if dpkg-architecture "-a$HOST_ARCH" -imusl-any-any || dpkg-architecture "-a$HOST_ARCH" -iany-arc; then
+ 		echo "work around time64 abi duality build failure https://github.com/SELinuxProject/selinux/issues/476"
+@@ -3278,7 +3481,7 @@ patch_linux() {
+ 	local kernel_arch
+ 	kernel_arch=
+ 	cat - debian/changelog <<EOF |
+-linux ($(dpkg-parsechangelog -SVersion)+rebootstrap1) $SUITE; urgency=medium
++linux ($(dpkg-parsechangelog -SVersion)+rebootstrap1) UNRELEASED; urgency=medium
+ 
+   * Update for $HOST_ARCH
+ 
+@@ -3292,6 +3495,7 @@ EOF
+ 			kernel_arch=$HOST_ARCH
+ 		;;
+ 		loong64) kernel_arch=loongarch ;;
++		knc) kernel_arch=x86 ;;
+ 		mipsr6el) kernel_arch=mips; ;;
+ 		powerpcel) kernel_arch=powerpc; ;;
+ 		sh3) kernel_arch=sh; ;;
+@@ -3751,10 +3955,26 @@ patch_xxhash() {
+  ifneq (,$(filter $(DEB_HOST_ARCH_CPU),i386 amd64))
+  	export LIBXXH_DISPATCH=1
+ EOF
++	test "$HOST_ARCH" = knc || return 0
++	echo "knc: xxhash without the x86 dispatcher (it assumes SSE2 on every x86_64)"
++	drop_privs sed -i -e 's/^ifneq (,$(filter $(DEB_HOST_ARCH_CPU),i386 amd64))$/export DISPATCH = $(if $(filter knc,$(DEB_HOST_ARCH)),0,1)\nifneq (,$(filter $(DEB_HOST_ARCH),i386 amd64))/' debian/rules
++	grep -q 'filter $(DEB_HOST_ARCH),i386 amd64' debian/rules && grep -q '^export DISPATCH' debian/rules
+ }
+ 
++if test "$HOST_ARCH" = knc; then
++	# only for the final knc packages (iproute2, openssh, apt)
++	for pkg in iproute2 iptables libbpf libmnl libnftnl libnfnetlink libnetfilter-conntrack json-c libfido2 libcbor; do
++		add_automatic "$pkg"
++	done
++fi
++
+ add_automatic xz-utils
+ patch_xz_utils() {
++	if test "$HOST_ARCH" = knc; then
++		echo "knc: xz range decoder in C (its x86-64 inline asm uses cmov unconditionally)"
++		grep -q 'ifndef LZMA_RANGE_DECODER_CONFIG' src/liblzma/rangecoder/range_decoder.h
++		drop_privs sed -i -e '1a export DEB_CPPFLAGS_MAINT_APPEND += -DLZMA_RANGE_DECODER_CONFIG=0' debian/rules
++	fi
+ 	if ! dpkg-architecture "-a$HOST_ARCH" -ignu-any-any; then
+ 		echo "allow overriding DPKG_GENSYMBOLS_CHECK_LEVEL #1126384"
+ 		drop_privs patch -p1 <<'EOF'
+@@ -3946,6 +4166,12 @@ else
+ 	touch "$REPODIR/stamps/linux_1"
+ 	progress_mark "linux-libc-dev build"
+ fi
++if test "$HOST_ARCH" = knc; then
++	# the stamp skips the step above on restarts: make sure our headers
++	# (with /usr/include/x86_64-linux-gnuknc/asm) replace forky's
++	apt_get_install linux-libc-dev
++	test -e /usr/include/x86_64-linux-gnuknc/asm/errno.h
++fi
+ 
+ if dpkg-architecture "-a$HOST_ARCH" -ihurd-any; then
+ if test -f "$REPODIR/stamps/gnumach_1"; then
+@@ -4156,6 +4382,21 @@ else
+ 	drop_privs rm -Rf gcc3
+ fi
+ progress_mark "cross gcc stage3 build"
++if test "$HOST_ARCH" = knc; then
++	# amd64 and knc libraries look alike to ld; for DT_NEEDED it follows
++	# /etc/ld.so.conf, where x86_64-linux-gnu comes first. The stage3 compiler
++	# predates the LINK_SPEC fix in gcc17-knc.diff, so add it via a specs file.
++	apt_get_install "gcc-$GCC_VER-for-host:$HOST_ARCH" "g++-$GCC_VER-for-host:$HOST_ARCH"
++	specdir=$(dirname "$(x86_64-linux-gnuknc-gcc-$GCC_VER -print-libgcc-file-name)")
++	# a default specs file replaces init_spec() (-lgcc_eh/-lgcc_s logic), so it
++	# must be the complete -dumpspecs output with the link spec extended
++	rm -f "$specdir/specs"
++	x86_64-linux-gnuknc-gcc-$GCC_VER -dumpspecs | awk 'p { $0 = $0 " -rpath-link /usr/lib/x86_64-linux-gnuknc"; p = 0 } q { $0 = $0 " -U__i586 -U__i586__ -U__pentium -U__pentium__"; q = 0 } /^\*link:$/ { p = 1 } /^\*cpp:$/ { q = 1 } { print }' > "$specdir/specs.new"
++	mv "$specdir/specs.new" "$specdir/specs"
++	x86_64-linux-gnuknc-gcc-$GCC_VER -### -x c /dev/null -o /dev/null 2>&1 | grep -q 'rpath-link /usr/lib/x86_64-linux-gnuknc'
++	# the installed cross compiler predates the i386-c.cc fix: it calls 64-bit knc an i586 (libcap2)
++	! x86_64-linux-gnuknc-gcc-$GCC_VER -dM -E -x c /dev/null | grep -E '__(i586|pentium)' || exit 1
++fi
+ 
+ if test "$ENABLE_MULTIARCH_GCC" != yes; then
+ if test -f "$REPODIR/stamps/gcc_f1"; then
+@@ -4305,6 +4546,12 @@ for pkg in $(discover_essential); do
+ 		echo "rebootstrap-debug: not scheduling essential package $pkg"
+ 	fi
+ done
++if test "$HOST_ARCH" = knc; then
++	# knc: a bootable minimal system (sysvinit), not just build-essential
++	for pkg in util-linux perl pam shadow procps ifupdown insserv startpar sysvinit e2fsprogs kmod less; do
++		add_need "$pkg"
++	done
++fi
+ add_need acl # by elfutils, gettext, systemd
+ add_need apt # almost essential
+ add_need attr # by gettext, libcap-ng
+@@ -4439,6 +4686,78 @@ assert_built() {
+ 	return 1
+ }
+ 
++# ---- knc: parts that can also run alone, in parallel (KNC_PART=net|gcc, own copy of the repo) ----
++knc_net_tools() {
++# network tools after the core system, before the slow and optional native compiler
++for pkg in iproute2 libedit libfido2 wtmpdb tcp-wrappers; do
++	set_contains "$built_packages" "$pkg" || add_need "$pkg"
++done
++automatically_cross_build_packages
++cross_build openssh pkg.openssh.nognome openssh_1
++}
++knc_native_gcc() {
++if test -f "$REPODIR/stamps/gcc_native"; then
++	echo "skipping rebuild of the native knc compiler"
++else
++	apt_get_install debhelper gawk patchutils bison flex lsb-release quilt libtool $GCC_AUTOCONF sharutils time "binutils$HOST_ARCH_SUFFIX" \
++		"libc-dev:$HOST_ARCH" "libgmp-dev:$HOST_ARCH" "libmpfr-dev:$HOST_ARCH" "libmpc-dev:$HOST_ARCH" "libisl-dev:$HOST_ARCH" "zlib1g-dev:$HOST_ARCH" "libzstd-dev:$HOST_ARCH"
++	cross_build_setup "gcc-$GCC_VER" gcc_native
++	echo "knc: -mimci; own version so that apt takes it as an upgrade"
++	drop_privs sed -i -e '1s/(\([^)]*\))/(\1+knc2)/' debian/changelog
++	head -1 debian/changelog
++	(
++		nolang="${GCC_NOLANG:-} fortran" # C and C++ only
++		export DEB_BUILD_OPTIONS="$DEB_BUILD_OPTIONS${nolang:+ nolang=$(join_words , $nolang)}"
++		hook=$(get_hook buildenv "gcc-$GCC_VER") && "$hook" "$HOST_ARCH"
++		drop_privs dpkg-buildpackage "-a$HOST_ARCH" -d -T control
++		dpkg-checkbuilddeps "-a$HOST_ARCH" || : # tell unmet build depends
++		drop_privs_exec dpkg-buildpackage "-a$HOST_ARCH" -d -B -uc -us
++	)
++	cd ..
++	ls -l
++	# keep the stage3 cross compiler and runtime libraries: add only what is new
++	for f in ./*.deb; do
++		p=$(dpkg-deb -f "$f" Package); v=$(dpkg-deb -f "$f" Version); a=$(dpkg-deb -f "$f" Architecture)
++		if reprepro --list-format '${version}\n' listfilter rebootstrap "Package (== $p), Architecture (== $a)" | grep -qxF "$v"; then
++			rm -v "$f"
++		fi
++	done
++	pickup_additional_packages ./*.deb
++	touch "$REPODIR/stamps/gcc_native"
++	cd ..
++	drop_privs rm -Rf gcc_native
++fi
++}
++knc_binutils() {
++if test -f "$REPODIR/stamps/binutils_2"; then
++	echo "skipping cross rebuild of binutils"
++else
++	cross_build_setup binutils binutils_2
++	apt_get_build_dep "-a$HOST_ARCH" --arch-only -P nocheck,pkg.binutils.nojava ./
++	check_binNMU
++	(
++		buildenv_binutils
++		drop_privs_exec dpkg-buildpackage "-a$HOST_ARCH" -Pnocheck,pkg.binutils.nojava -B -uc -us
++	)
++	cd ..
++	ls -l
++	drop_privs sed -i -e '/^ .* binutils-for-host_.*deb$/d' ./*.changes
++	pickup_additional_packages *.changes
++	touch "$REPODIR/stamps/binutils_2"
++	compare_native ./*.deb
++	cd ..
++	drop_privs rm -Rf binutils_2
++fi
++}
++case "${KNC_PART:-}" in
++	prep) exit 0 ;;
++	one) # one package, started by tools/parallel-build.py
++		if test "$KNC_PKG" = binutils; then knc_binutils; else cross_build "$KNC_PKG" "${KNC_PROFILES:-}" "$KNC_STAMP"; fi
++		exit 0 ;;
++	net) need_packages=; knc_net_tools; exit 0 ;;
++	gcc) knc_native_gcc; exit 0 ;;
++esac
++
+ automatically_cross_build_packages
+ 
+ cross_build zlib
+@@ -4614,32 +4933,14 @@ mark_built gettext
+ 
+ automatically_cross_build_packages
+ 
+-if test -f "$REPODIR/stamps/binutils_2"; then
+-	echo "skipping cross rebuild of binutils"
+-else
+-	cross_build_setup binutils binutils_2
+-	apt_get_build_dep "-a$HOST_ARCH" --arch-only -P nocheck,pkg.binutils.nojava ./
+-	check_binNMU
+-	(
+-		buildenv_binutils
+-		drop_privs_exec dpkg-buildpackage "-a$HOST_ARCH" -Pnocheck,pkg.binutils.nojava -B -uc -us
+-	)
+-	cd ..
+-	ls -l
+-	drop_privs sed -i -e '/^ .* binutils-for-host_.*deb$/d' ./*.changes
+-	pickup_additional_packages *.changes
+-	touch "$REPODIR/stamps/binutils_2"
+-	compare_native ./*.deb
+-	cd ..
+-	drop_privs rm -Rf binutils_2
+-fi
++knc_binutils
+ progress_mark "cross build binutils"
+ mark_built binutils
+ # needed for build-essential
+ 
+ automatically_cross_build_packages
+ 
+-cross_build gnupg2 pkg.gnupg2.gpgvonly gnupg2_1
++cross_build gnupg2 "pkg.gnupg2.gpgvonly nodoc" gnupg2_1
+ mark_built gnupg2
+ # needed for apt
+ 
+@@ -4653,3 +4954,14 @@ package_list=$(mktemp -t packages.XXXXXXXXXX)
+ apt_list_files Packages | xargs '-d\n' grep-dctrl -FArchitecture -e "^($HOST_ARCH|all)\$" > "$package_list"
+ botch-distcheck-more-problems "--deb-native-arch=$HOST_ARCH" --successes --failures --explain --checkonly "build-essential:$HOST_ARCH, debhelper:$HOST_ARCH" "--bg=deb://$package_list" "--fg=deb://$package_list" || :
+ rm -f "$package_list"
++
++# ---- knc: final steps (native compiler, glibc against the final libgcc) ----
++if test "$HOST_ARCH" = knc; then
++# glibc again: stage2 linked the stage1 libgcc soft-fp (stmxcsr in __addtf3 & co.)
++cross_build "$LIBC_NAME" stage2 "${LIBC_NAME}_knc3" # stage2: only drops libgd/selinux/libcap extras
++
++knc_net_tools
++knc_native_gcc
++progress_mark "native knc compiler"
++$APT_GET -s install "build-essential:$HOST_ARCH" >/dev/null || echo "rebootstrap-warning: no build-essential:knc"
++fi

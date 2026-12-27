@@ -1,0 +1,123 @@
+Intel MPSS 3.8.6 (Xeon Phi Knights Corner) on Debian 13 / 14
+================================================================
+
+Packages
+--------
+  mpss-modules-dkms  host driver mic.ko, ported to Linux 6.12 / 7.x, built by DKMS
+  mpss-host          Intel 3.8.6 tools (mpssd micctrl micinfo micsmc micflash
+                     micrasd miccheck), libscif/COI/MYO in /usr/lib64, card boot
+                     images in /usr/share/mpss/boot, flash images in
+                     /usr/share/mpss/flash, plus systemd units
+  mpss-sdk-k1om      k1om cross gcc 5.1.1 and card sysroot (/opt/mpss/3.8.6)
+
+Before installing
+-----------------
+* BIOS: enable "Above 4G decoding" / "MMIO above 4 GB" (and on some boards
+  "PCIe 64-bit BAR"). The card has a large memory BAR and will not enumerate
+  properly without it. Check with:  lspci -d 8086: -nn | grep -i co-processor
+  and  lspci -vv -s <slot>  (all regions should be assigned, none "disabled").
+* Cooling: the passive cards (3120P/5110P/7120P/31S1P) need strong server
+  airflow through the fins. Without it they throttle or shut down within minutes.
+* Secure Boot: DKMS signs mic.ko with its own MOK key. If Secure Boot is on,
+  enrol it once:  mokutil --import /var/lib/dkms/mok.pub  and reboot.
+  Otherwise turn Secure Boot off.
+
+Install
+-------
+  apt install linux-headers-amd64 dkms
+  apt install ./mpss-modules-dkms_*.deb ./mpss-host_*.deb   [./mpss-sdk-k1om_*.deb]
+  modprobe mic
+  ls /sys/class/mic            -> ctrl  mic0  scif
+  micinfo                      (card details; works before the card is booted)
+
+First-time card configuration (as root)
+---------------------------------------
+  ssh-keygen -t ed25519        (if root has no key: micctrl copies the host
+                                users' public keys into the card image)
+  micctrl --initdefaults       creates /etc/mpss/default.conf, mic0.conf and
+                               /var/mpss/mic0 (RSA1/DSA key errors are normal:
+                               OpenSSH 10 no longer makes those types; the card
+                               gets RSA and ECDSA host keys)
+  systemctl enable --now mpss
+  micctrl -w ; micctrl -s      wait for, then show, "mic0: online"
+  ssh mic0                     (or ssh root@172.31.1.1)
+
+Networking: micctrl writes a static pair (card 172.31.1.1, host 172.31.1.254)
+to /etc/mpss/mic0.conf and an ifupdown stanza to /etc/network/interfaces.
+mpss.service changes "auto mic0" to "allow-hotplug mic0" so boot does not fail.
+On NetworkManager or networkd hosts, the mpss-net@mic0 unit (started from
+udev) sets the host address instead, and NetworkManager is told to leave mic*
+alone.
+
+Optional card software: the k1om RPMs (coi-dev, gdbserver, perf, ofed, ...)
+are in mpss-3.8.6-k1om.tar. Unpack the ones you need into a directory and
+add them as an overlay, e.g.
+  micctrl --overlay=RPM --source=/srv/mpss-k1om/gdbserver-*.rpm --state=on
+Do not add the whole directory: that tries to install all 1900 RPMs.
+
+Flash: micflash needs the card in "ready" state, not "online" (otherwise:
+"Failed to switch to maintenance mode ... Input/output error"):
+  systemctl stop micras ; micctrl -rw     (card OS stops; mpssd keeps running)
+  micflash -getversion                    3.8.6 ships 2.1.02.0391
+  micflash -save /root/mic0-flash.rom -device 0     (backup, read-only)
+  systemctl restart mpss                  (boots the card again)
+Update only if the version differs from 3.8.6's:
+  micflash -update -device all ; then power-cycle the host.
+
+micras (RAS/MCA error logging, log in /var/log/micras.log): enabled with
+  systemctl enable micras
+It is pulled in by mpss.service and waits (/usr/lib/mpss/mpss-wait-online)
+until every card with BootOnStart enabled is online, because micrasd exits
+with "No MIC device detected!" if started while the card is still booting.
+Waiting there instead of in mpss.service keeps boot from being held ~30 s.
+
+Virtio block device (a host file or disk as /dev/vda on the card; lost when
+the card reboots):
+  truncate -s 1G /var/tmp/mic0-vda.img
+  echo /var/tmp/mic0-vda.img > /sys/class/mic/mic0/virtblk_file
+  ssh root@mic0 'modprobe mic_virtblk; mkfs.ext2 /dev/vda; mkdir -p /mnt/vda;
+                 mount -t ext2 /dev/vda /mnt/vda'
+
+Offload: micnativeloadex ./card-binary  runs a k1om binary through COI.
+The COI tutorials (intel-coi docs) and MYO tutorials build with Debian's g++
+and the k1om SDK (. /opt/mpss/3.8.6/environment-setup-k1om-mpss-linux).
+Debian links with --as-needed and the COI Makefiles put -lcoi_host before the
+source file, so pass
+  make HOST_FLAGS="-Wl,--no-as-needed -lcoi_host -Wl,--enable-new-dtags" \
+       CXX="g++ -I/usr/include/intel-coi"
+MYO tutorials: copy X_service to the card and start it there first, then run
+X_client on the host (the card's busybox has no "timeout").
+
+Logs:   journalctl -u mpss     card console: /dev/ttyMIC0 (or micctrl --console)
+Status: micctrl -s   micsmc -a   micinfo
+
+Not packaged: Intel's Python 2 tools (micmgmt-python, the miccheck Python
+wrapper, micras python). Debian has no Python 2. /usr/bin/miccheck itself is
+a native binary and is included.
+
+Troubleshooting
+---------------
+* "No MIC boards present" in dmesg with the card installed: check lspci and
+  the BIOS 64-bit BAR / Above-4G settings (see above).
+* The card stays in "booting" or fails to come online with DMA errors in
+  dmesg: this 2017 driver predates default-on IOMMUs. Try booting the host
+  with  iommu=pt  (Intel or AMD), or else  intel_iommu=off / amd_iommu=off.
+* mic.ko is not autoloaded (Intel's driver has no PCI alias table);
+  mpss.service runs  modprobe mic  itself.
+* micinfo prints "sh: rpm: not found": harmless. It only uses it to show the
+  installed package version.
+
+Port status (2026-12-22)
+------------------------
+Tested on a 31S1P (57 cores, 8 GB) in a Debian 14 host, kernel 7.3.9:
+card boot (~25 s), clean shutdown/restart, host reboot autostart, virtual
+network, ssh/scp, micinfo/micsmc/micctrl, micras, micflash -getversion /
+-save / -devinfo, virtio-blk (ext2, 200 MB written and checked from the
+host), micnativeloadex, all 8 COI tutorials, all 10 MYO tutorials, and a
+228-thread k1om pthread program. Not tested: multiple cards, flash -update.
+
+Earlier, without a card, in QEMU with the Debian 6.12.122 and 7.3.9 kernels:
+module load/unload/reload, /dev/mic, /proc/scif, and a SCIF loopback test
+(connect, send/recv, register, writeto/readfrom with CPU and DMA flags,
+vwriteto/vreadfrom with the registration cache and MMU-notifier invalidate,
+scif_mmap, fences, poll).

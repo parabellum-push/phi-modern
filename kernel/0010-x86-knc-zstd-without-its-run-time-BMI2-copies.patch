@@ -1,0 +1,29 @@
+From c4d5a24e683b2fb59020698a0a5af7c6d8100318 Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Thu, 24 Dec 2026 21:52:51 +0000
+Subject: [PATCH] x86/knc: zstd without its run-time BMI2 copies
+
+The card never selects them, and objtool cannot decode the VEX form that gas
+emits for their lzcnt/tzcnt.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ lib/zstd/common/portability_macros.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/lib/zstd/common/portability_macros.h b/lib/zstd/common/portability_macros.h
+index e1890b32d..279d97e31 100644
+--- a/lib/zstd/common/portability_macros.h
++++ b/lib/zstd/common/portability_macros.h
+@@ -63,7 +63,7 @@
+       || (defined(__GNUC__) \
+           && (__GNUC__ >= 11))) \
+       && (defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)) \
+-      && !defined(__BMI2__)
++      && !defined(__BMI2__) && !defined(__KNC_ABI__)
+ #    define DYNAMIC_BMI2 1
+ #  else
+ #    define DYNAMIC_BMI2 0
+-- 
+2.43.0
+

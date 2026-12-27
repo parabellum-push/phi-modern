@@ -1,0 +1,184 @@
+From 8ae3117dcbc29f8948b7298371d28c6b42c19f75 Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Tue, 22 Dec 2026 19:24:50 +0000
+Subject: [PATCH 2/9] x86/knc: no cmov in user range clamp, no prefetch/movnti
+
+---
+ arch/x86/Kconfig                  |  4 ++--
+ arch/x86/include/asm/processor.h  |  2 +-
+ arch/x86/include/asm/uaccess.h    |  2 ++
+ arch/x86/include/asm/uaccess_64.h | 14 ++++++++++++++
+ arch/x86/lib/Makefile             |  3 ++-
+ arch/x86/lib/copy_page_64.S       |  2 ++
+ arch/x86/lib/csum-copy_64.S       |  2 ++
+ arch/x86/lib/getuser.S            |  6 ++++++
+ arch/x86/platform/knc/knc.c       |  1 +
+ 9 files changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index dff1e8927..687f99572 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -95,13 +95,13 @@ config X86
+ 	select ARCH_HAS_MEMBARRIER_SYNC_CORE
+ 	select ARCH_HAS_NMI_SAFE_THIS_CPU_OPS
+ 	select ARCH_HAS_NON_OVERLAPPING_ADDRESS_SPACE
+-	select ARCH_HAS_PMEM_API		if X86_64
++	select ARCH_HAS_PMEM_API		if X86_64 && !X86_KNC
+ 	select ARCH_HAS_PREEMPT_LAZY
+ 	select ARCH_HAS_PTDUMP
+ 	select ARCH_HAS_PTE_SPECIAL
+ 	select ARCH_HAS_HW_PTE_YOUNG
+ 	select ARCH_HAS_NONLEAF_PMD_YOUNG	if PGTABLE_LEVELS > 2
+-	select ARCH_HAS_UACCESS_FLUSHCACHE	if X86_64
++	select ARCH_HAS_UACCESS_FLUSHCACHE	if X86_64 && !X86_KNC
+ 	select ARCH_HAS_COPY_MC			if X86_64
+ 	select ARCH_HAS_SET_MEMORY
+ 	select ARCH_HAS_SET_DIRECT_MAP
+diff --git a/arch/x86/include/asm/processor.h b/arch/x86/include/asm/processor.h
+index ec9db0dfa..a03bd9c2d 100644
+--- a/arch/x86/include/asm/processor.h
++++ b/arch/x86/include/asm/processor.h
+@@ -626,7 +626,7 @@ extern char			ignore_fpu_irq;
+ #define HAVE_ARCH_PICK_MMAP_LAYOUT 1
+ #define ARCH_HAS_PREFETCHW
+ 
+-#ifdef CONFIG_X86_32
++#if defined(CONFIG_X86_32) || defined(CONFIG_X86_KNC)
+ # define BASE_PREFETCH		""
+ # define ARCH_HAS_PREFETCH
+ #else
+diff --git a/arch/x86/include/asm/uaccess.h b/arch/x86/include/asm/uaccess.h
+index 3a0dd3c2b..739566bb9 100644
+--- a/arch/x86/include/asm/uaccess.h
++++ b/arch/x86/include/asm/uaccess.h
+@@ -507,7 +507,9 @@ extern struct movsl_mask {
+ } ____cacheline_aligned_in_smp movsl_mask;
+ #endif
+ 
++#ifndef CONFIG_X86_KNC	/* no movnti/sfence on Knights Corner */
+ #define ARCH_HAS_NONTEMPORAL_UACCESS 1
++#endif
+ 
+ /*
+  * The "unsafe" user accesses aren't really "unsafe", but the naming
+diff --git a/arch/x86/include/asm/uaccess_64.h b/arch/x86/include/asm/uaccess_64.h
+index 20de34cc9..9cbd245a3 100644
+--- a/arch/x86/include/asm/uaccess_64.h
++++ b/arch/x86/include/asm/uaccess_64.h
+@@ -64,6 +64,18 @@ static inline unsigned long __untagged_addr_remote(struct mm_struct *mm,
+ static inline void __user *mask_user_address(const void __user *ptr)
+ {
+ 	void __user *ret;
++#ifdef CONFIG_X86_KNC
++	/* no CMOV on Knights Corner; it is in-order, so a branch is safe */
++	asm("cmp %1,%0\n\t"
++	    "jbe 1f\n\t"
++	    "mov %1,%0\n"
++	    "1:"
++		:"=r" (ret)
++		:"r" (runtime_const_ptr(USER_PTR_MAX)),
++		 "0" (ptr)
++		: "cc");
++	return ret;
++#endif
+ 	asm("cmp %1,%0\n\t"
+ 	    "cmova %1,%0"
+ 		:"=r" (ret)
+@@ -147,6 +159,7 @@ raw_copy_to_user(void __user *dst, const void *src, unsigned long size)
+ 	return copy_user_generic((__force void *)dst, src, size);
+ }
+ 
++#ifndef CONFIG_X86_KNC
+ #define copy_to_nontemporal copy_to_nontemporal
+ extern size_t copy_to_nontemporal(void *dst, const void *src, size_t size);
+ extern size_t copy_user_flushcache(void *dst, const void __user *src, size_t size);
+@@ -170,6 +183,7 @@ copy_from_user_flushcache(void *dst, const void __user *src, size_t size)
+ 	kasan_check_write(dst, size);
+ 	return copy_user_flushcache(dst, src, size);
+ }
++#endif /* !CONFIG_X86_KNC */
+ 
+ /*
+  * Zero Userspace.
+diff --git a/arch/x86/lib/Makefile b/arch/x86/lib/Makefile
+index 2dba7f83e..e08f7f012 100644
+--- a/arch/x86/lib/Makefile
++++ b/arch/x86/lib/Makefile
+@@ -58,7 +58,8 @@ ifneq ($(CONFIG_GENERIC_CSUM),y)
+ endif
+         lib-y += clear_page_64.o copy_page_64.o
+         lib-y += memmove_64.o memset_64.o
+-        lib-y += copy_user_64.o copy_user_uncached_64.o
++        lib-y += copy_user_64.o
++        lib-$(if $(CONFIG_X86_KNC),,y) += copy_user_uncached_64.o
+         lib-y += cmpxchg16b_emu.o
+         lib-y += bhi.o
+ endif
+diff --git a/arch/x86/lib/copy_page_64.S b/arch/x86/lib/copy_page_64.S
+index d8e87fedc..f1799b240 100644
+--- a/arch/x86/lib/copy_page_64.S
++++ b/arch/x86/lib/copy_page_64.S
+@@ -40,7 +40,9 @@ SYM_FUNC_START_LOCAL(copy_page_regs)
+ 	movq	0x8*6(%rsi), %r11
+ 	movq	0x8*7(%rsi), %r12
+ 
++#ifndef CONFIG_X86_KNC
+ 	prefetcht0 5*64(%rsi)
++#endif
+ 
+ 	movq	%rax, 0x8*0(%rdi)
+ 	movq	%rbx, 0x8*1(%rdi)
+diff --git a/arch/x86/lib/csum-copy_64.S b/arch/x86/lib/csum-copy_64.S
+index d9e16a2cf..5c9b5551a 100644
+--- a/arch/x86/lib/csum-copy_64.S
++++ b/arch/x86/lib/csum-copy_64.S
+@@ -84,6 +84,7 @@ SYM_FUNC_START(csum_partial_copy_generic)
+ 	source
+ 	movq  56(%rdi), %r13
+ 
++#ifndef CONFIG_X86_KNC
+ 30:
+ 	/*
+ 	 * No _ASM_EXTABLE_UA; this is used for intentional prefetch on a
+@@ -91,6 +92,7 @@ SYM_FUNC_START(csum_partial_copy_generic)
+ 	 */
+ 	_ASM_EXTABLE(30b, 2f)
+ 	prefetcht0 5*64(%rdi)
++#endif
+ 2:
+ 	adcq  %rbx, %rax
+ 	adcq  %r8, %rax
+diff --git a/arch/x86/lib/getuser.S b/arch/x86/lib/getuser.S
+index 9d5654b8a..b2e6352b0 100644
+--- a/arch/x86/lib/getuser.S
++++ b/arch/x86/lib/getuser.S
+@@ -43,7 +43,13 @@
+ .if IS_ENABLED(CONFIG_X86_64)
+ 	RUNTIME_CONST_PTR USER_PTR_MAX, rdx
+ 	cmp %rdx, %rax
++#ifdef CONFIG_X86_KNC
++	jbe .Lknc_range_ok_\@
++	mov %rdx, %rax
++.Lknc_range_ok_\@:
++#else
+ 	cmova %rdx, %rax
++#endif
+ .else
+ 	cmp $TASK_SIZE_MAX-\size+1, %eax
+ 	jae .Lbad_get_user
+diff --git a/arch/x86/platform/knc/knc.c b/arch/x86/platform/knc/knc.c
+index 38f01376d..a31decdea 100644
+--- a/arch/x86/platform/knc/knc.c
++++ b/arch/x86/platform/knc/knc.c
+@@ -28,6 +28,7 @@
+ #include <asm/e820/api.h>
+ #include <asm/i8259.h>
+ #include <asm/io_apic.h>
++#include <asm/irqdomain.h>
+ #include <asm/knc.h>
+ #include <asm/mpspec.h>
+ #include <asm/reboot.h>
+-- 
+2.43.0
+

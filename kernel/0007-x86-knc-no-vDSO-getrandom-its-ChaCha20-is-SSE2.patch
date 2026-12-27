@@ -1,0 +1,40 @@
+From 00d4e2d5dd3abcacd4cae181511c7784e15bd8bd Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Thu, 24 Dec 2026 18:21:14 +0000
+Subject: [PATCH 7/9] x86/knc: no vDSO getrandom (its ChaCha20 is SSE2)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/x86/Kconfig                    | 2 +-
+ arch/x86/entry/vdso/vdso64/Makefile | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 39665801d..e4374420b 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -305,7 +305,7 @@ config X86
+ 	select HAVE_UNSTABLE_SCHED_CLOCK
+ 	select HAVE_UNWIND_USER_FP		if X86_64
+ 	select HAVE_USER_RETURN_NOTIFIER
+-	select VDSO_GETRANDOM			if X86_64
++	select VDSO_GETRANDOM			if X86_64 && !X86_KNC
+ 	select HOTPLUG_PARALLEL			if SMP && X86_64
+ 	select HOTPLUG_SMT			if SMP
+ 	select HOTPLUG_SPLIT_STARTUP		if SMP && X86_32
+diff --git a/arch/x86/entry/vdso/vdso64/Makefile b/arch/x86/entry/vdso/vdso64/Makefile
+index c2353a065..35cea5c90 100644
+--- a/arch/x86/entry/vdso/vdso64/Makefile
++++ b/arch/x86/entry/vdso/vdso64/Makefile
+@@ -9,7 +9,7 @@ vdsos-$(CONFIG_X86_X32_ABI)	+= x32
+ 
+ # Files to link into the vDSO:
+ vobjs-y					:= note.o vclock_gettime.o vgetcpu.o
+-vobjs-y					+= vgetrandom.o vgetrandom-chacha.o
++vobjs-$(CONFIG_VDSO_GETRANDOM)					+= vgetrandom.o vgetrandom-chacha.o
+ vobjs-$(CONFIG_X86_SGX)			+= vsgx.o
+ vobjs-$(CONFIG_FUTEX_ROBUST_UNLOCK)	+= vfutex.o
+ 
+-- 
+2.43.0
+

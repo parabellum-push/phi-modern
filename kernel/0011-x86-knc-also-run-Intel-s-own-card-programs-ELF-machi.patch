@@ -1,0 +1,48 @@
+From 817a0eecd7072a0ec3b024663d79d3aff3609f40 Mon Sep 17 00:00:00 2001
+From: Xeon Phi port <root@localhost>
+Date: Thu, 24 Dec 2026 21:54:53 +0000
+Subject: [PATCH] x86/knc: also run Intel's own card programs (ELF machine
+ K1OM)
+
+Same system calls; tested with Intel's coi_daemon and four COI tutorials.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ arch/x86/include/asm/elf.h  | 6 ++++++
+ include/uapi/linux/elf-em.h | 1 +
+ 2 files changed, 7 insertions(+)
+
+diff --git a/arch/x86/include/asm/elf.h b/arch/x86/include/asm/elf.h
+index 4133c790e..ace2a99c4 100644
+--- a/arch/x86/include/asm/elf.h
++++ b/arch/x86/include/asm/elf.h
+@@ -142,8 +142,14 @@ do {						\
+ /*
+  * This is used to ensure we don't load something for the wrong architecture.
+  */
++#ifdef CONFIG_X86_KNC
++/* Also run Intel's own card binaries (MPSS k1om ABI); same system calls. */
++#define elf_check_arch(x)			\
++	((x)->e_machine == EM_X86_64 || (x)->e_machine == EM_K1OM)
++#else
+ #define elf_check_arch(x)			\
+ 	((x)->e_machine == EM_X86_64)
++#endif
+ 
+ #define compat_elf_check_arch(x)					\
+ 	((elf_check_arch_ia32(x) && ia32_enabled_verbose()) ||		\
+diff --git a/include/uapi/linux/elf-em.h b/include/uapi/linux/elf-em.h
+index ef38c2bc5..da1b343b5 100644
+--- a/include/uapi/linux/elf-em.h
++++ b/include/uapi/linux/elf-em.h
+@@ -43,6 +43,7 @@
+ #define EM_HEXAGON	164	/* QUALCOMM Hexagon */
+ #define EM_NDS32	167	/* Andes Technology compact code size
+ 				   embedded RISC processor family */
++#define EM_K1OM		181	/* Intel K1OM (Knights Corner) */
+ #define EM_AARCH64	183	/* ARM 64 bit */
+ #define EM_TILEPRO	188	/* Tilera TILEPro */
+ #define EM_MICROBLAZE	189	/* Xilinx MicroBlaze */
+-- 
+2.43.0
+

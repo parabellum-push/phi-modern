@@ -1,0 +1,4 @@
+# Intel MPSS (Xeon Phi KNC).  The driver itself names the nodes /dev/mic/*.
+SUBSYSTEM=="mic", KERNEL=="scif|ctrl", MODE="0666"
+# host end of the card's virtual Ethernet
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="mic[0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="mpss-net@%k.service"
